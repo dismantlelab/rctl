@@ -182,12 +182,18 @@ async def get_task_status(task_id: str):
 
 def ensure_cloudflared_binary():
     binary_name = "cloudflared.exe" if os.name == "nt" else "cloudflared"
-    binary_path = os.path.join(SERVER_ROOT, binary_name)
-    if not os.path.isfile(binary_path):
-        raise RuntimeError("cloudflared is not installed")
-    if os.name != "nt":
-        os.chmod(binary_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
-    return binary_path
+    cloudflared_bin = os.path.join(SERVER_ROOT, binary_name)
+    if not os.path.exists(cloudflared_bin):
+        print("Downloading cloudflared...")
+        download_url = (
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+            if os.name == "nt"
+            else "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+        )
+        urllib.request.urlretrieve(download_url, cloudflared_bin)
+        if os.name != "nt":
+            os.chmod(cloudflared_bin, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+    return cloudflared_bin
 
 
 def _safe_extract(zip_ref, dest_dir):
