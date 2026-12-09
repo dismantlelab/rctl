@@ -52,6 +52,43 @@ def _get_raw_value(key: str) -> str:
     )
 
 
+def _load_kaggle_dataset_secrets(filename: str = "rctl-secrets.json") -> Dict[str, str]:
+    kaggle_input = Path("/kaggle/input")
+    if not kaggle_input.is_dir():
+        return {}
+
+    # Check common Kaggle mount patterns first (e.g., /kaggle/input/datasets/<user>/<slug>/<file>
+    # or /kaggle/input/<slug>/<file>), then fall back to a full recursive walk.
+    candidates = [
+        *kaggle_input.glob(f"datasets/*/*/{filename}"),
+        *kaggle_input.glob(f"*/{filename}"),
+    ]
+
+    seen: set[Path] = set()
+    for candidate in candidates:
+        seen.add(candidate)
+        if candidate.is_file():
+            try:
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return {str(k): str(v) for k, v in data.items() if v is not None}
+            except (OSError, json.JSONDecodeError):
+                continue
+
+    for root, _, files in os.walk(kaggle_input, followlinks=True):
+        if filename in files:
+            candidate = Path(root) / filename
+            if candidate in seen:
+                continue
+            try:
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return {str(k): str(v) for k, v in data.items() if v is not None}
+            except (OSError, json.JSONDecodeError):
+                continue
+
+    return {}
+
 def load_auth_registry() -> Dict[str, str]:
     raw = _get_raw_value("AUTH_TOKENS")
     if raw:
@@ -79,12 +116,26 @@ def load_server_config() -> Dict[str, str]:
     runtime_env = get_runtime_env()
     if runtime_env == "kaggle":
         print("Running in Kaggle environment.")
-        from kaggle_secrets import UserSecretsClient  # type: ignore
+        auth_token = ""
+        cf_tunnel_token = ""
 
-        secrets_client = UserSecretsClient()
+        try:
+            from kaggle_secrets import UserSecretsClient  # type: ignore
+
+            secrets_client = UserSecretsClient()
+            auth_token = secrets_client.get_secret("AUTH_TOKEN") or ""
+            cf_tunnel_token = secrets_client.get_secret("CF_TUNNEL_TOKEN") or ""
+        except Exception:
+            pass
+
+        if not auth_token or not cf_tunnel_token:
+            dataset_secrets = _load_kaggle_dataset_secrets("rctl-secrets.json")
+            auth_token = auth_token or dataset_secrets.get("AUTH_TOKEN", "")
+            cf_tunnel_token = cf_tunnel_token or dataset_secrets.get("CF_TUNNEL_TOKEN", "")
+
         return {
-            "AUTH_TOKEN": secrets_client.get_secret("AUTH_TOKEN") or "",
-            "CF_TUNNEL_TOKEN": secrets_client.get_secret("CF_TUNNEL_TOKEN") or "",
+            "AUTH_TOKEN": auth_token,
+            "CF_TUNNEL_TOKEN": cf_tunnel_token,
         }
 
     if runtime_env == "colab":
