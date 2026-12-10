@@ -48,7 +48,13 @@ git clone <your-repo-url>
 cd rctl
 pip install -e .
 ```
-
+or with Pypi
+```bash
+# cli
+pip install dismantlelab-rctl
+# server
+pip install dismantlelab-rctl[server]
+```
 ## Configuration
 
 Copy the example environment file and update it:
