@@ -125,9 +125,66 @@ This tool is designed for controlled, authenticated remote access. A few importa
 
 For production or shared environments, use a strong token and avoid exposing the service without proper access controls.
 
+## Agent Skills
+
+This repository ships portable [Agent Skills](https://agentskills.io) in `.agents/skills/` using the open `SKILL.md` format:
+
+- `rctl-remote-ops` — Configure `rctl_cli`, sync repositories, execute remote commands, and troubleshoot client errors.
+- `rctl-server-setup` — Generate auth tokens, configure secrets (`local`, Kaggle, Colab), and run `rctl.rctl_server` with Cloudflare tunnels.
+- `rctl-dev-verify` — Run syntax/unit checks and verify changes against `rctl` security invariants.
+
+### Automatic Discovery
+
+Tools that follow the `.agents/skills/` convention pick these skills up automatically when you open this repository:
+
+- **Antigravity CLI**
+- **OpenAI Codex CLI**
+- **OpenCode**
+
+### Install Across Coding Agents (`npx skills`)
+
+Use [`skills`](https://github.com/vercel-labs/skills) to install these skills into **Codex**, **Antigravity**, **Claude Code**, **OpenCode**, and other supported agents:
+
+```bash
+# List available skills in this repository
+npx skills add dismantlelab/rctl --list
+
+# Install all skills into specific agents for the current project
+npx skills add dismantlelab/rctl -a codex -a antigravity -a claude-code -a opencode
+
+# Install the client & server skills globally (-g) for use across any project
+npx skills add dismantlelab/rctl -g --skill rctl-remote-ops --skill rctl-server-setup -a codex -a antigravity -a claude-code -a opencode
+```
+
+To install from a local clone instead of GitHub, replace `dismantlelab/rctl` with the path to your local directory (for example, `.` from the repo root).
+
+### Manual Paths by Agent
+
+If you prefer copying or symlinking skill folders manually from `.agents/skills/`:
+
+| Agent / CLI | Project Path | Global Path |
+| :--- | :--- | :--- |
+| **Antigravity CLI** | `.agents/skills/<name>/` | `~/.gemini/config/skills/<name>/` |
+| **Codex CLI** | `.agents/skills/<name>/` or `.codex/skills/<name>/` | `~/.codex/skills/<name>/` or `~/.agents/skills/<name>/` |
+| **Claude Code** | `.claude/skills/<name>/` | `~/.claude/skills/<name>/` |
+| **OpenCode** | `.agents/skills/<name>/` or `.opencode/skills/<name>/` | `~/.config/opencode/skills/<name>/` or `~/.agents/skills/<name>/` |
+
+- **Claude Code**: Once installed in `.claude/skills/` or `~/.claude/skills/`, skills match automatically and can also be invoked directly as `/rctl-remote-ops`, `/rctl-server-setup`, or `/rctl-dev-verify`.
+- **Antigravity CLI**: You can also point `.agents/skills.json` or `~/.gemini/config/skills.json` at a custom folder via `"entries": [{ "path": "..." }]`.
+
 ## Project Structure
 
 ```text
+.agents/
+  skills/
+    rctl-dev-verify/
+      SKILL.md
+      references/
+        architecture.md
+    rctl-remote-ops/
+      SKILL.md
+    rctl-server-setup/
+      SKILL.md
 rctl/
   __init__.py
   config.py
