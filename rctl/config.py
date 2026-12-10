@@ -75,7 +75,11 @@ def _load_kaggle_dataset_secrets(filename: str = "rctl-secrets.json") -> Dict[st
             except (OSError, json.JSONDecodeError):
                 continue
 
-    for root, _, files in os.walk(kaggle_input, followlinks=True):
+    max_depth = 4
+    base_depth = len(kaggle_input.parts)
+    for root, dirs, files in os.walk(kaggle_input, followlinks=True):
+        if len(Path(root).parts) - base_depth >= max_depth:
+            dirs[:] = []
         if filename in files:
             candidate = Path(root) / filename
             if candidate in seen:

@@ -18,6 +18,16 @@ SERVER_URL = ""
 AUTH_TOKEN = ""
 PROJECT_NAME = ""
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+POLL_WAIT_SECONDS = 15
+FALLBACK_POLL_INTERVAL_SECONDS = 0.5
+_http_session = None
+
+
+def _get_session():
+    global _http_session
+    if _http_session is None and requests is not None:
+        _http_session = requests.Session()
+    return _http_session
 
 
 def validate_server_url(url: str) -> str:
@@ -76,7 +86,7 @@ def main():
 
 def send_command(command: str, endpoint: str):
     try:
-        response = requests.post(
+        response = _get_session().post(
             endpoint,
             json={"command": command},
             headers={"X-Auth-Token": AUTH_TOKEN},
@@ -94,31 +104,39 @@ def send_command(command: str, endpoint: str):
 
 def poll_task(task_id: str, server_url: str):
     status_url = f"{server_url}/task/{task_id}"
+    session = _get_session()
     while True:
         try:
-            response = requests.get(
+            started = time.monotonic()
+            response = session.get(
                 status_url,
+                params={"wait": POLL_WAIT_SECONDS},
                 headers={"X-Auth-Token": AUTH_TOKEN},
-                timeout=10,
+                timeout=POLL_WAIT_SECONDS + 5,
             )
+            elapsed = time.monotonic() - started
             if response.status_code == 200:
                 data = response.json()
-                if data.get("stdout"):
-                    print(data["stdout"], end="", flush=True)
-                if data.get("stderr"):
-                    print(data["stderr"], file=sys.stderr, end="", flush=True)
+                stdout = data.get("stdout")
+                stderr = data.get("stderr")
+                if stdout:
+                    print(stdout, end="", flush=True)
+                if stderr:
+                    print(stderr, file=sys.stderr, end="", flush=True)
                 if data.get("completed"):
                     return {
                         "exit_code": data.get("exit_code", 1),
                         "cwd": data.get("cwd", ""),
                     }
+                # Avoid busy-looping if talking to an older server that ignores ?wait=.
+                if not stdout and not stderr and elapsed < FALLBACK_POLL_INTERVAL_SECONDS:
+                    time.sleep(FALLBACK_POLL_INTERVAL_SECONDS)
             else:
                 print(f"\n[Client Error] Polling failed: {response.status_code}")
                 return None
         except Exception as exc:
             print(f"\n[Client Error] Connection lost: {exc}")
             return None
-        time.sleep(0.5)
 
 
 def sync_repository():
@@ -134,7 +152,12 @@ def sync_repository():
     }
 
     try:
-        with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as zipf:
+        with zipfile.ZipFile(
+            zip_buffer,
+            mode="w",
+            compression=zipfile.ZIP_DEFLATED,
+            compresslevel=1,
+        ) as zipf:
             for root, dirs, files in os.walk(".", followlinks=False):
                 dirs[:] = sorted(d for d in dirs if d not in exclude_dirs)
                 for filename in sorted(files):
@@ -162,7 +185,7 @@ def sync_repository():
             return False
 
         upload_url = f"{SERVER_URL}/upload/{PROJECT_NAME}"
-        with requests.post(
+        with _get_session().post(
             upload_url,
             files={"file": ("repo.zip", zip_buffer, "application/zip")},
             headers={"X-Auth-Token": AUTH_TOKEN},

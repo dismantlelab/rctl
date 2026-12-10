@@ -2,7 +2,9 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from rctl import config as rctl_config
 from rctl.config import load_config, load_auth_registry
 
 
@@ -36,6 +38,44 @@ class LoadConfigTests(unittest.TestCase):
             self.assertEqual(config["SERVER_URL"], "https://from-env.com")
             self.assertEqual(config["AUTH_TOKEN"], "c" * 32)
             self.assertEqual(config["PROJECT_NAME"], "env-project")
+
+    def test_kaggle_dataset_secrets_respects_max_depth(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shallow = Path(tmpdir, "a", "b", "rctl-secrets.json")
+            shallow.parent.mkdir(parents=True)
+            shallow.write_text('{"AUTH_TOKEN": "shallow-token"}', encoding="utf-8")
+
+            deep_only_root = tempfile.TemporaryDirectory()
+            try:
+                deep = Path(deep_only_root.name, "1", "2", "3", "4", "5", "rctl-secrets.json")
+                deep.parent.mkdir(parents=True)
+                deep.write_text('{"AUTH_TOKEN": "too-deep"}', encoding="utf-8")
+
+                orig_path = rctl_config.Path
+
+                def fake_path(arg):
+                    if arg == "/kaggle/input":
+                        return orig_path(tmpdir)
+                    return orig_path(arg)
+
+                with mock.patch.object(rctl_config, "Path", side_effect=fake_path):
+                    self.assertEqual(
+                        rctl_config._load_kaggle_dataset_secrets("rctl-secrets.json"),
+                        {"AUTH_TOKEN": "shallow-token"},
+                    )
+
+                def fake_deep_path(arg):
+                    if arg == "/kaggle/input":
+                        return orig_path(deep_only_root.name)
+                    return orig_path(arg)
+
+                with mock.patch.object(rctl_config, "Path", side_effect=fake_deep_path):
+                    self.assertEqual(
+                        rctl_config._load_kaggle_dataset_secrets("rctl-secrets.json"),
+                        {},
+                    )
+            finally:
+                deep_only_root.cleanup()
 
 
 if __name__ == "__main__":
