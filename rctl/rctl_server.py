@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 import asyncio
+import atexit
 import codecs
 import hmac
 import io
 import os
 import re
+import shutil
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -23,12 +27,36 @@ import uvicorn
 
 from rctl.config import load_server_config
 
+_PLACEHOLDER_AUTH_TOKENS = {
+    "replace-with-at-least-32-random-characters",
+    "your-secret-token-replace-with-random-value",
+}
+_SCRUBBED_ENV_KEYS = ("AUTH_TOKEN", "AUTH_TOKENS", "CF_TUNNEL_TOKEN", "TUNNEL_TOKEN")
+
+
+def _validate_auth_token(token: str) -> str:
+    if not token:
+        raise RuntimeError("AUTH_TOKEN is required. Refusing to start in unauthenticated mode.")
+    if token != token.strip() or not token.strip():
+        raise RuntimeError("AUTH_TOKEN must not contain leading or trailing whitespace.")
+    if len(token) < 32:
+        raise RuntimeError("AUTH_TOKEN must contain at least 32 characters.")
+    if token.lower() in _PLACEHOLDER_AUTH_TOKENS:
+        raise RuntimeError("AUTH_TOKEN is set to a placeholder value. Generate a random token.")
+    if len(set(token)) < 8:
+        raise RuntimeError("AUTH_TOKEN has insufficient entropy. Generate a random token.")
+    return token
+
+
+def _scrubbed_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for secret_key in _SCRUBBED_ENV_KEYS:
+        env.pop(secret_key, None)
+    return env
+
+
 config = load_server_config()
-AUTH_TOKEN = config.get("AUTH_TOKEN", "")
-if not AUTH_TOKEN:
-    raise RuntimeError("AUTH_TOKEN is required. Refusing to start in unauthenticated mode.")
-if len(AUTH_TOKEN) < 32:
-    raise RuntimeError("AUTH_TOKEN must contain at least 32 characters.")
+AUTH_TOKEN = _validate_auth_token(config.get("AUTH_TOKEN", ""))
 
 CF_TUNNEL_TOKEN = config.get("CF_TUNNEL_TOKEN", "")
 RUNNING_IN_COLAB = "google.colab" in sys.modules
@@ -38,11 +66,106 @@ nest_asyncio.apply()
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
+TASK_TIMEOUT_SECONDS = 300
+MAX_TASK_AGE_SECONDS = 3600
+MAX_TRACKED_TASKS = 100
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_BYTES + 1024 * 1024
+MAX_ARCHIVE_ENTRIES = 10_000
+EXTRACT_CHUNK_BYTES = 64 * 1024
+TASK_OUTPUT_LIMIT = 10 * 1024 * 1024
+MAX_TASK_OUTPUT_FILE_BYTES = 50 * 1024 * 1024
+MAX_CONCURRENT_POLLERS = 32
+REAPER_INTERVAL_SECONDS = 1.0
+CWD_TAIL_BYTES = 8192
+MAX_POLL_WAIT_SECONDS = 30.0
+POLL_STEP_SECONDS = 0.05
+CWD_MARKER = f"__RCTL_CWD_{uuid.uuid4().hex}__"
+
+
+class _UploadTooLargeError(Exception):
+    pass
+
+
+class UploadSizeLimitMiddleware:
+    """Reject oversized POST /upload/* requests before multipart parsing buffers them."""
+
+    def __init__(self, asgi_app, max_bytes: int):
+        self.asgi_app = asgi_app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope.get("type") != "http"
+            or scope.get("method") != "POST"
+            or not scope.get("path", "").startswith("/upload/")
+        ):
+            await self.asgi_app(scope, receive, send)
+            return
+
+        content_lengths = [
+            value
+            for key, value in scope.get("headers", ())
+            if key.lower() == b"content-length"
+        ]
+        if len(content_lengths) > 1:
+            response = JSONResponse(status_code=400, content={"detail": "Duplicate Content-Length header"})
+            await response(scope, receive, send)
+            return
+        if content_lengths:
+            try:
+                declared_size = int(content_lengths[0].decode("ascii"))
+            except (UnicodeDecodeError, ValueError):
+                response = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
+                await response(scope, receive, send)
+                return
+            if declared_size < 0:
+                response = JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
+                await response(scope, receive, send)
+                return
+            if declared_size > self.max_bytes:
+                response = JSONResponse(status_code=413, content={"detail": "Upload too large"})
+                await response(scope, receive, send)
+                return
+
+        received_bytes = 0
+        response_started = False
+
+        async def limited_receive():
+            nonlocal received_bytes
+            message = await receive()
+            if message.get("type") == "http.request":
+                received_bytes += len(message.get("body", b""))
+                if received_bytes > self.max_bytes:
+                    raise _UploadTooLargeError()
+            return message
+
+        async def tracked_send(message):
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.asgi_app(scope, limited_receive, tracked_send)
+        except _UploadTooLargeError:
+            if not response_started:
+                response = JSONResponse(status_code=413, content={"detail": "Upload too large"})
+                await response(scope, receive, send)
+                return
+            raise
+
+
+# Added before enforce_auth_token so Starlette executes auth first, then size limiting.
+app.add_middleware(UploadSizeLimitMiddleware, max_bytes=MAX_UPLOAD_REQUEST_BYTES)
+
 
 @app.middleware("http")
 async def enforce_auth_token(request, call_next):
     supplied = request.headers.get("x-auth-token", "")
-    if not supplied or not hmac.compare_digest(supplied, AUTH_TOKEN):
+    if not supplied or not hmac.compare_digest(
+        supplied.encode("utf-8"), AUTH_TOKEN.encode("utf-8")
+    ):
         return JSONResponse(status_code=401, content={"error": "Unauthorized"})
     return await call_next(request)
 
@@ -54,20 +177,66 @@ elif RUNNING_IN_KAGGLE:
 else:
     SERVER_ROOT = os.getcwd()
 os.makedirs(SERVER_ROOT, exist_ok=True)
+SERVER_ROOT = os.path.realpath(SERVER_ROOT)
 
-TASK_TIMEOUT_SECONDS = 300
-MAX_TASK_AGE_SECONDS = 3600
-MAX_TRACKED_TASKS = 100
-MAX_UPLOAD_BYTES = 100 * 1024 * 1024
-TASK_OUTPUT_LIMIT = 10 * 1024 * 1024
-CWD_TAIL_BYTES = 8192
-MAX_POLL_WAIT_SECONDS = 30.0
-POLL_STEP_SECONDS = 0.05
-CWD_MARKER = "__RCTL_CWD_MARKER__"
+_PROJECT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_RESERVED_PROJECT_NAMES = {"tasks", "rctl", "scripts", "tests"}
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+_upload_commit_lock = threading.Lock()
+_pollers_lock = threading.Lock()
+_active_pollers = 0
+_reaper_stop_event = threading.Event()
+_reaper_thread = None
 tasks = {}
 tasks_lock = threading.Lock()
 task_dir = os.path.join(SERVER_ROOT, "tasks")
 os.makedirs(task_dir, mode=0o700, exist_ok=True)
+
+
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        else:
+            proc.wait(timeout=5)
+        return
+
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        proc.wait(timeout=5)
 
 
 class CodeExecutionRequest(BaseModel):
@@ -76,24 +245,54 @@ class CodeExecutionRequest(BaseModel):
 
 class Task:
     def __init__(self, task_id, command, cwd):
+        if not task_id or os.path.basename(task_id) != task_id or task_id in {".", ".."}:
+            raise ValueError("Invalid task ID")
         self.task_id = task_id
         self.command = command
         self.cwd = cwd
+        self.cwd_marker = f"__RCTL_CWD_{uuid.uuid4().hex}__"
         self.lock = threading.Lock()
         self.stdout_path = os.path.join(task_dir, f"{task_id}.stdout")
         self.stderr_path = os.path.join(task_dir, f"{task_id}.stderr")
-        self.stdout_file = open(self.stdout_path, "wb+")
-        self.stderr_file = open(self.stderr_path, "wb+")
+        self.stdout_file = None
+        self.stderr_file = None
+        open_flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            stdout_fd = os.open(self.stdout_path, open_flags, 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(stdout_fd, 0o600)
+            self.stdout_file = os.fdopen(stdout_fd, "wb+")
 
-        full_command = f"{command}\nprintf '\\n{CWD_MARKER}%s\\n' \"$PWD\""
-        self.proc = subprocess.Popen(
-            full_command,
-            shell=True,
-            executable="/bin/bash" if os.name != "nt" else None,
-            stdout=self.stdout_file,
-            stderr=self.stderr_file,
-            cwd=cwd,
-        )
+            stderr_fd = os.open(self.stderr_path, open_flags, 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(stderr_fd, 0o600)
+            self.stderr_file = os.fdopen(stderr_fd, "wb+")
+
+            if os.name != "nt":
+                full_command = (
+                    f"{command}\n"
+                    f"__rctl_rc=$?\n"
+                    f"printf '\\n{self.cwd_marker}%s\\n' \"$PWD\"\n"
+                    f"exit \"$__rctl_rc\""
+                )
+            else:
+                full_command = command
+            popen_kwargs = {
+                "shell": True,
+                "executable": "/bin/bash" if os.name != "nt" else None,
+                "stdout": self.stdout_file,
+                "stderr": self.stderr_file,
+                "cwd": cwd,
+                "env": _scrubbed_env(),
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                popen_kwargs["start_new_session"] = True
+            self.proc = subprocess.Popen(full_command, **popen_kwargs)
+        except Exception:
+            self.cleanup_files()
+            raise
         self.start_time = time.time()
         self.finished_time = None
         self.last_read_offset_stdout = 0
@@ -101,16 +300,41 @@ class Task:
         self.stdout_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.stderr_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.completed = False
+        self.output_truncated = False
         self.cwd_parsed = False
         self.exit_code = None
 
     def _close_output_files(self):
         for handle in (self.stdout_file, self.stderr_file):
+            if handle is None:
+                continue
             try:
                 if not handle.closed:
                     handle.close()
             except OSError:
                 pass
+
+    def _has_exceeded_output_limit(self) -> bool:
+        for path in (self.stdout_path, self.stderr_path):
+            try:
+                if os.path.getsize(path) > MAX_TASK_OUTPUT_FILE_BYTES:
+                    return True
+            except OSError:
+                pass
+        return False
+
+    def _needs_status_check(self) -> bool:
+        if self.completed:
+            return False
+        if self.proc.poll() is not None:
+            return True
+        if self._has_exceeded_output_limit():
+            return True
+        return (time.time() - self.start_time) > TASK_TIMEOUT_SECONDS
+
+    def _locked_check_status(self) -> None:
+        with self.lock:
+            self.check_status()
 
     def check_status(self):
         if self.completed:
@@ -120,13 +344,15 @@ class Task:
             self.completed = True
             self.finished_time = time.time()
             self._close_output_files()
+        elif self._has_exceeded_output_limit():
+            _terminate_process_tree(self.proc)
+            self.output_truncated = True
+            self.exit_code = -9
+            self.completed = True
+            self.finished_time = time.time()
+            self._close_output_files()
         elif time.time() - self.start_time > TASK_TIMEOUT_SECONDS:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
+            _terminate_process_tree(self.proc)
             self.exit_code = -9
             self.completed = True
             self.finished_time = time.time()
@@ -163,6 +389,21 @@ class Task:
             except subprocess.TimeoutExpired:
                 pass
 
+    async def wait_for_activity_async(self, wait_seconds: float) -> None:
+        if wait_seconds <= 0:
+            return
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            if self._needs_status_check():
+                await asyncio.to_thread(self._locked_check_status)
+            with self.lock:
+                if self.completed or self.has_unread_output():
+                    return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(POLL_STEP_SECONDS, remaining))
+
     def read_new(self, path: str, offset_attr: str, decoder) -> str:
         try:
             file_size = os.path.getsize(path)
@@ -189,8 +430,8 @@ class Task:
             file_size = f.tell()
             f.seek(max(0, file_size - CWD_TAIL_BYTES))
             tail_text = f.read().decode("utf-8", errors="replace")
-        if CWD_MARKER in tail_text:
-            candidate = tail_text.rsplit(CWD_MARKER, 1)[1].strip()
+        if self.cwd_marker in tail_text:
+            candidate = tail_text.rsplit(self.cwd_marker, 1)[1].strip()
             if os.path.isdir(candidate):
                 self.cwd = candidate
         return self.cwd
@@ -204,24 +445,88 @@ class Task:
                 pass
 
 
-def gc_tasks():
+def gc_tasks(reserve_slot: bool = False):
     now = time.time()
-    to_cleanup = []
     with tasks_lock:
-        stale = [tid for tid, task in tasks.items() if task.completed and task.finished_time and now - task.finished_time > MAX_TASK_AGE_SECONDS]
-        for tid in stale:
-            to_cleanup.append(tasks.pop(tid))
-        if len(tasks) > MAX_TRACKED_TASKS:
-            completed = sorted((tid for tid, task in tasks.items() if task.completed), key=lambda tid: tasks[tid].finished_time or 0)
-            for tid in completed[:len(tasks) - MAX_TRACKED_TASKS]:
+        snapshot = list(tasks.items())
+
+    states = []
+    for tid, task in snapshot:
+        with task.lock:
+            task.check_status()
+            states.append((tid, task, task.completed, task.finished_time))
+
+    to_cleanup = []
+    target_max = max(0, MAX_TRACKED_TASKS - 1) if reserve_slot else MAX_TRACKED_TASKS
+    with tasks_lock:
+        for tid, task, completed, finished_time in states:
+            if (
+                tid in tasks
+                and completed
+                and finished_time is not None
+                and now - finished_time > MAX_TASK_AGE_SECONDS
+            ):
                 to_cleanup.append(tasks.pop(tid))
+        if len(tasks) > target_max:
+            completed_items = sorted(
+                (
+                    (tid, finished_time or 0.0)
+                    for tid, _task, completed, finished_time in states
+                    if tid in tasks and completed
+                ),
+                key=lambda item: item[1],
+            )
+            excess = len(tasks) - target_max
+            for tid, _finished_time in completed_items[:excess]:
+                to_cleanup.append(tasks.pop(tid))
+
     for task in to_cleanup:
         task.cleanup_files()
 
 
+def _task_reaper_loop():
+    while not _reaper_stop_event.wait(REAPER_INTERVAL_SECONDS):
+        try:
+            gc_tasks()
+        except Exception:
+            pass
+
+
+def start_task_reaper():
+    global _reaper_thread
+    if _reaper_thread is not None and _reaper_thread.is_alive():
+        return
+    _reaper_stop_event.clear()
+    _reaper_thread = threading.Thread(target=_task_reaper_loop, daemon=True)
+    _reaper_thread.start()
+
+
+def stop_task_reaper():
+    _reaper_stop_event.set()
+
+
+def _read_task_response(task: Task) -> dict:
+    with task.lock:
+        task.check_status()
+        new_stdout = task.read_new(task.stdout_path, "last_read_offset_stdout", task.stdout_decoder)
+        new_stderr = task.read_new(task.stderr_path, "last_read_offset_stderr", task.stderr_decoder)
+        cwd = task.parse_cwd_from_tail()
+        if task.completed and task.cwd_marker in new_stdout:
+            new_stdout = new_stdout.rsplit(task.cwd_marker, 1)[0]
+        completed = task.completed
+        exit_code = task.exit_code
+    return {
+        "completed": completed,
+        "exit_code": exit_code,
+        "stdout": new_stdout,
+        "stderr": new_stderr,
+        "cwd": cwd,
+    }
+
+
 @app.post("/exec")
 def execute_command(req: CodeExecutionRequest):
-    gc_tasks()
+    gc_tasks(reserve_slot=True)
     with tasks_lock:
         if len(tasks) >= MAX_TRACKED_TASKS:
             raise HTTPException(status_code=429, detail="Too many active tasks")
@@ -231,26 +536,25 @@ def execute_command(req: CodeExecutionRequest):
 
 
 @app.get("/task/{task_id}")
-def get_task_status(task_id: str, wait: float = Query(0.0, ge=0.0, le=MAX_POLL_WAIT_SECONDS)):
+async def get_task_status(task_id: str, wait: float = Query(0.0, ge=0.0, le=MAX_POLL_WAIT_SECONDS)):
+    global _active_pollers
     with tasks_lock:
         task = tasks.get(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
 
     if wait > 0:
-        task.wait_for_activity(wait)
+        with _pollers_lock:
+            if _active_pollers >= MAX_CONCURRENT_POLLERS:
+                raise HTTPException(status_code=429, detail="Too many concurrent poll requests")
+            _active_pollers += 1
+        try:
+            await task.wait_for_activity_async(wait)
+        finally:
+            with _pollers_lock:
+                _active_pollers -= 1
 
-    with task.lock:
-        task.check_status()
-        new_stdout = task.read_new(task.stdout_path, "last_read_offset_stdout", task.stdout_decoder)
-        new_stderr = task.read_new(task.stderr_path, "last_read_offset_stderr", task.stderr_decoder)
-        cwd = task.parse_cwd_from_tail()
-        if task.completed and CWD_MARKER in new_stdout:
-            new_stdout = new_stdout.rsplit(CWD_MARKER, 1)[0]
-        completed = task.completed
-        exit_code = task.exit_code
-
-    return {"completed": completed, "exit_code": exit_code, "stdout": new_stdout, "stderr": new_stderr, "cwd": cwd}
+    return await asyncio.to_thread(_read_task_response, task)
 
 
 def ensure_cloudflared_binary():
@@ -269,24 +573,181 @@ def ensure_cloudflared_binary():
     return cloudflared_bin
 
 
-def _safe_extract(zip_ref, dest_dir):
-    dest_real = os.path.realpath(dest_dir)
-    total_size = 0
-    for member in zip_ref.infolist():
-        name = member.filename
-        if "\\x00" in name or os.path.isabs(name) or re.match(r"^[A-Za-z]:", name):
-            raise ValueError(f"Unsafe path in archive: {name}")
-        target = os.path.realpath(os.path.join(dest_real, name))
-        if target != dest_real and not target.startswith(dest_real + os.sep):
-            raise ValueError(f"Unsafe path in archive: {name}")
-        if member.is_dir():
+def _validate_project_name(project_name: str) -> None:
+    if not _PROJECT_NAME_RE.fullmatch(project_name):
+        raise HTTPException(status_code=400, detail="Invalid project name")
+    if project_name.endswith("."):
+        raise HTTPException(status_code=400, detail="Invalid project name")
+    lower_name = project_name.lower()
+    if lower_name in _RESERVED_PROJECT_NAMES:
+        raise HTTPException(status_code=400, detail="Reserved project name")
+    if project_name.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        raise HTTPException(status_code=400, detail="Reserved project name")
+
+
+def _validate_archive_member(member: zipfile.ZipInfo) -> tuple[list[str], bool]:
+    name = member.filename
+    if "\x00" in name or "\\" in name or os.path.isabs(name) or re.match(r"^[A-Za-z]:", name):
+        raise ValueError(f"Unsafe path in archive: {name}")
+    if member.flag_bits & 0x1:
+        raise ValueError(f"Encrypted archive entries are not allowed: {name}")
+
+    unix_type = (member.external_attr >> 16) & 0o170000
+    if unix_type == 0o120000:
+        raise ValueError(f"Symlinks are not allowed: {name}")
+    if unix_type not in (0, 0o100000, 0o040000):
+        raise ValueError(f"Unsupported file type in archive: {name}")
+
+    is_dir = member.is_dir() or unix_type == 0o040000
+    stripped = name.rstrip("/")
+    if not stripped or stripped == ".":
+        return ([], True)
+
+    parts: list[str] = []
+    for part in stripped.split("/"):
+        if not part or part == ".":
             continue
-        if member.external_attr >> 16 & 0o170000 == 0o120000:
-            raise ValueError(f"Symlinks are not allowed: {name}")
-        total_size += member.file_size
-        if total_size > MAX_UPLOAD_BYTES:
-            raise ValueError("Archive exceeds size limit")
-    zip_ref.extractall(dest_real)
+        if part == "..":
+            raise ValueError(f"Unsafe path in archive: {name}")
+        if ":" in part or part.endswith((".", " ")):
+            raise ValueError(f"Unsafe path in archive: {name}")
+        if part.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+            raise ValueError(f"Unsafe path in archive: {name}")
+        parts.append(part)
+
+    if not parts:
+        return ([], True)
+    return (parts, is_dir)
+
+
+def _ensure_no_symlink_components(base_real: str, rel_parts: list[str]) -> str:
+    current = base_real
+    for part in rel_parts:
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            raise ValueError("Refusing to traverse symlink in destination")
+    resolved = os.path.realpath(current)
+    if resolved != base_real and not resolved.startswith(base_real + os.sep):
+        raise ValueError("Unsafe destination path")
+    return current
+
+
+def _commit_staging_dir(staging_dir: str, dest_dir: str) -> None:
+    dest_parent = os.path.realpath(os.path.dirname(os.path.abspath(dest_dir)))
+    if os.path.islink(dest_dir):
+        raise ValueError("Destination cannot be a symlink")
+    dest_candidate = os.path.realpath(dest_dir)
+    if dest_candidate == dest_parent or not dest_candidate.startswith(dest_parent + os.sep):
+        raise ValueError("Invalid destination")
+    os.makedirs(dest_candidate, mode=0o700, exist_ok=True)
+    dest_real = os.path.realpath(dest_candidate)
+    if dest_real == dest_parent or not dest_real.startswith(dest_parent + os.sep):
+        raise ValueError("Invalid destination")
+
+    for root, dirs, files in os.walk(staging_dir, followlinks=False):
+        rel_root = os.path.relpath(root, staging_dir)
+        root_parts = [] if rel_root == "." else rel_root.split(os.sep)
+        dst_root = _ensure_no_symlink_components(dest_real, root_parts)
+        for dirname in dirs:
+            dst_sub = _ensure_no_symlink_components(dest_real, [*root_parts, dirname])
+            if os.path.exists(dst_sub) and not os.path.isdir(dst_sub):
+                raise ValueError("Archive conflicts with existing destination path")
+            os.makedirs(dst_sub, mode=0o700, exist_ok=True)
+        for filename in files:
+            src_file = os.path.join(root, filename)
+            dst_file = _ensure_no_symlink_components(dest_real, [*root_parts, filename])
+            if os.path.isdir(dst_file):
+                raise ValueError("Archive conflicts with existing destination path")
+            os.replace(src_file, dst_file)
+
+
+def _safe_extract(zip_ref, dest_dir):
+    infos = zip_ref.infolist()
+    if len(infos) > MAX_ARCHIVE_ENTRIES:
+        raise ValueError("Archive contains too many entries")
+
+    validated_entries: list[tuple[zipfile.ZipInfo, list[str], bool]] = []
+    seen_files: set[str] = set()
+    seen_dirs: set[str] = set()
+    header_total_size = 0
+
+    for member in infos:
+        parts, is_dir = _validate_archive_member(member)
+        if not parts:
+            continue
+        norm_key = "/".join(parts)
+        if os.name == "nt":
+            norm_key = norm_key.lower()
+        if is_dir:
+            if norm_key in seen_files:
+                raise ValueError(f"Archive path collision: {member.filename}")
+            seen_dirs.add(norm_key)
+        else:
+            if member.file_size < 0:
+                raise ValueError(f"Unsafe file size in archive: {member.filename}")
+            header_total_size += member.file_size
+            if header_total_size > MAX_UPLOAD_BYTES:
+                raise ValueError("Archive exceeds size limit")
+            if norm_key in seen_files or norm_key in seen_dirs:
+                raise ValueError(f"Archive path collision: {member.filename}")
+            seen_files.add(norm_key)
+        # Ensure no parent prefix conflicts with an explicit file entry.
+        for idx in range(1, len(parts)):
+            parent_key = "/".join(parts[:idx])
+            if os.name == "nt":
+                parent_key = parent_key.lower()
+            if parent_key in seen_files:
+                raise ValueError(f"Archive path collision: {member.filename}")
+            seen_dirs.add(parent_key)
+        validated_entries.append((member, parts, is_dir))
+
+    dest_parent = os.path.realpath(os.path.dirname(os.path.abspath(dest_dir)))
+    staging_dir = tempfile.mkdtemp(prefix=".rctl_upload_", dir=dest_parent)
+    staging_real = os.path.realpath(staging_dir)
+    actual_total_size = 0
+    open_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+
+    try:
+        for member, parts, is_dir in validated_entries:
+            if is_dir:
+                target_dir = _ensure_no_symlink_components(staging_real, parts)
+                if os.path.exists(target_dir) and not os.path.isdir(target_dir):
+                    raise ValueError(f"Archive path collision: {member.filename}")
+                os.makedirs(target_dir, mode=0o700, exist_ok=True)
+                continue
+
+            if len(parts) > 1:
+                parent_dir = _ensure_no_symlink_components(staging_real, parts[:-1])
+                if os.path.exists(parent_dir) and not os.path.isdir(parent_dir):
+                    raise ValueError(f"Archive path collision: {member.filename}")
+                os.makedirs(parent_dir, mode=0o700, exist_ok=True)
+
+            target_path = _ensure_no_symlink_components(staging_real, parts)
+            if os.path.isdir(target_path):
+                raise ValueError(f"Archive path collision: {member.filename}")
+
+            fd = os.open(target_path, open_flags, 0o600)
+            with os.fdopen(fd, "wb") as out_file, zip_ref.open(member, "r") as source:
+                while True:
+                    remaining = MAX_UPLOAD_BYTES - actual_total_size
+                    chunk = source.read(min(EXTRACT_CHUNK_BYTES, remaining + 1))
+                    if not chunk:
+                        break
+                    actual_total_size += len(chunk)
+                    if actual_total_size > MAX_UPLOAD_BYTES:
+                        raise ValueError("Archive exceeds size limit")
+                    out_file.write(chunk)
+
+        with _upload_commit_lock:
+            _commit_staging_dir(staging_real, dest_dir)
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def _extract_upload_stream(stream, dest_dir: str) -> None:
@@ -315,35 +776,79 @@ def _extract_upload_stream(stream, dest_dir: str) -> None:
 
 @app.post("/upload/{project_name}")
 async def upload_file(project_name: str, file: UploadFile = File(...)):
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", project_name):
-        raise HTTPException(status_code=400, detail="Invalid project name")
+    _validate_project_name(project_name)
 
-    dest_dir = os.path.realpath(os.path.join(SERVER_ROOT, project_name))
-    if dest_dir == SERVER_ROOT or not dest_dir.startswith(SERVER_ROOT + os.sep):
+    server_root_real = os.path.realpath(SERVER_ROOT)
+    candidate_dir = os.path.join(server_root_real, project_name)
+    if os.path.islink(candidate_dir):
         raise HTTPException(status_code=400, detail="Invalid destination")
-    os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+    dest_dir = os.path.realpath(candidate_dir)
+    if dest_dir == server_root_real or not dest_dir.startswith(server_root_real + os.sep):
+        raise HTTPException(status_code=400, detail="Invalid destination")
 
     try:
         await asyncio.to_thread(_extract_upload_stream, file.file, dest_dir)
-        return {"status": "success", "message": f"Extracted to {dest_dir}"}
-    except zipfile.BadZipFile:
+        return {"status": "success", "message": f"Extracted project '{project_name}'"}
+    except (zipfile.BadZipFile, zipfile.LargeZipFile):
         raise HTTPException(status_code=400, detail="Invalid ZIP archive")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except (RuntimeError, NotImplementedError):
+        raise HTTPException(status_code=400, detail="Unsupported or encrypted ZIP archive")
     finally:
         await file.close()
 
 
+_tunnel_proc = None
+_tunnel_lock = threading.Lock()
+
+
+def stop_cloudflare_tunnel():
+    global _tunnel_proc
+    with _tunnel_lock:
+        proc = _tunnel_proc
+        _tunnel_proc = None
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+atexit.register(stop_cloudflare_tunnel)
+
+
 def start_cloudflare_tunnel():
+    global _tunnel_proc
+    stop_cloudflare_tunnel()
     cloudflared_bin = ensure_cloudflared_binary()
+    tunnel_env = _scrubbed_env()
+
     if CF_TUNNEL_TOKEN:
-        tunnel_cmd = [cloudflared_bin, "tunnel", "run", "--token", CF_TUNNEL_TOKEN]
+        tunnel_cmd = [cloudflared_bin, "tunnel", "run"]
+        tunnel_env["TUNNEL_TOKEN"] = CF_TUNNEL_TOKEN
     else:
-        tunnel_cmd = [cloudflared_bin, "tunnel", "--url", "http://localhost:8000"]
+        tunnel_cmd = [cloudflared_bin, "tunnel", "--url", "http://127.0.0.1:8000"]
 
     tunnel_log = os.path.join(SERVER_ROOT, "tunnel.log")
-    with open(tunnel_log, "w") as log_file:
-        subprocess.Popen(tunnel_cmd, stdout=log_file, stderr=log_file)
+    if os.path.islink(tunnel_log):
+        raise RuntimeError("Refusing to write tunnel log to a symlink")
+    log_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    log_fd = os.open(tunnel_log, log_flags, 0o600)
+    if hasattr(os, "fchmod"):
+        os.fchmod(log_fd, 0o600)
+    with os.fdopen(log_fd, "w", encoding="utf-8") as log_file:
+        proc = subprocess.Popen(
+            tunnel_cmd,
+            stdout=log_file,
+            stderr=log_file,
+            env=tunnel_env,
+        )
+    with _tunnel_lock:
+        _tunnel_proc = proc
 
     if not CF_TUNNEL_TOKEN:
         deadline = time.monotonic() + 15.0
@@ -355,16 +860,26 @@ def start_cloudflare_tunnel():
                         match = pattern.search(line)
                         if match:
                             print(f"\nSERVER IS LIVE! Copy this URL for your local client:\n{match.group(0)}\n")
-                            return
+                            return proc
             except OSError:
                 pass
+            if proc.poll() is not None:
+                return proc
             time.sleep(0.1)
+    return proc
 
 
 def run_api_server():
-    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="info")
+    start_task_reaper()
+    try:
+        uvicorn.run(app, host="127.0.0.1", port=8000, log_level="info")
+    finally:
+        stop_task_reaper()
 
 
 if __name__ == "__main__":
     start_cloudflare_tunnel()
-    run_api_server()
+    try:
+        run_api_server()
+    finally:
+        stop_cloudflare_tunnel()

@@ -67,16 +67,18 @@ Then edit .env with your values:
 
 ```env
 PUBLIC_URL="https://your-tunnel-url.trycloudflare.com"
-AUTH_TOKEN="your-secret-token"
+AUTH_TOKEN="<at-least-32-random-characters>"
 PROJECT_NAME="my_project"
 ```
 
 ### Configuration Notes
 
 - PUBLIC_URL is the public address used by the client to reach the server.
-- AUTH_TOKEN is required for secure access.
+- AUTH_TOKEN is required (at least 32 random characters; generate with `python scripts/generate_auth_token.py`).
 - PROJECT_NAME is used for project-specific upload handling.
-- CL_TUNNEL_TOKEN is optional if you want to use a Cloudflare tunnel token instead of a quick tunnel.
+- CF_TUNNEL_TOKEN is optional if you want to use a Cloudflare tunnel token instead of a quick tunnel.
+- On Linux/macOS, the client falls back to `$XDG_CONFIG_HOME/rctl/config.env` (or `~/.config/rctl/config.env`) and stores `readline` history with `0o600` permissions in `$XDG_STATE_HOME/rctl/history` (set `RCTL_NO_HISTORY=1` to disable).
+- On Kaggle, set `RCTL_KAGGLE_SECRETS_DATASET` (`<slug>` or `<user>/<slug>`) to pin a secrets dataset when multiple datasets are attached.
 
 ## Running the Server
 
@@ -87,8 +89,8 @@ python -m rctl.rctl_server
 ```
 
 The server will:
+- validate that `AUTH_TOKEN` is configured and at least 32 characters (refusing to start otherwise),
 - start the API service,
-- generate a token if none is configured,
 - and attempt to expose the service through a tunnel if possible.
 
 ## Using the Client
