@@ -133,12 +133,23 @@ This tool is designed for controlled, authenticated remote access. A few importa
 
 For production or shared environments, use a strong token and avoid exposing the service without proper access controls.
 
+## Optional MCP Server (Google OAuth 2.1)
+
+`rctl_server` can also expose a Streamable HTTP MCP endpoint at `/mcp` with tools `run_command`, `exec_command`, and `get_task_status`, protected by a Google OAuth 2.1 proxy and an explicit email allowlist.
+
+1. Install extras: `pip install "dismantlelab-rctl[server,mcp]"`
+2. Register `https://<your-public-domain>/oauth/callback` as an Authorized Redirect URI on a Google Cloud OAuth 2.0 Web Client.
+3. Set all four required variables: `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `PUBLIC_URL`, and `MCP_ALLOWED_EMAILS` (comma-separated verified emails).
+
+If any required variable is missing (or `[mcp]` dependencies are not installed), MCP setup is **skipped automatically** and the `X-Auth-Token` REST server starts normally. See [.agents/skills/rctl-mcp-setup/SKILL.md](.agents/skills/rctl-mcp-setup/SKILL.md) for the full setup recipe.
+
 ## Agent Skills
 
 This repository ships portable [Agent Skills](https://agentskills.io) in `.agents/skills/` using the open `SKILL.md` format:
 
 - `rctl-remote-ops` — Configure `rctl_cli`, sync repositories, execute remote commands, and troubleshoot client errors.
 - `rctl-server-setup` — Generate auth tokens, configure secrets (`local`, Kaggle, Colab), and run `rctl.rctl_server` with Cloudflare tunnels.
+- `rctl-mcp-setup` — Enable the optional Google OAuth 2.1-protected MCP server at `/mcp` (automatically skipped if required OAuth env vars are missing).
 - `rctl-dev-verify` — Run syntax/unit checks and verify changes against `rctl` security invariants.
 
 ### Automatic Discovery

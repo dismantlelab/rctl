@@ -2,6 +2,7 @@
 import asyncio
 import atexit
 import codecs
+from contextlib import asynccontextmanager
 import hmac
 import io
 import os
@@ -25,7 +26,7 @@ from pydantic import BaseModel, Field
 import nest_asyncio
 import uvicorn
 
-from rctl.config import load_server_config
+from rctl.config import load_mcp_config, load_server_config
 
 _PLACEHOLDER_AUTH_TOKENS = {
     "replace-with-at-least-32-random-characters",
@@ -160,8 +161,14 @@ class UploadSizeLimitMiddleware:
 app.add_middleware(UploadSizeLimitMiddleware, max_bytes=MAX_UPLOAD_REQUEST_BYTES)
 
 
+_mcp_enabled = False
+_mcp_oauth_paths: frozenset[str] = frozenset()
+
+
 @app.middleware("http")
 async def enforce_auth_token(request, call_next):
+    if _mcp_enabled and request.url.path in _mcp_oauth_paths:
+        return await call_next(request)
     supplied = request.headers.get("x-auth-token", "")
     if not supplied or not hmac.compare_digest(
         supplied.encode("utf-8"), AUTH_TOKEN.encode("utf-8")
@@ -524,19 +531,17 @@ def _read_task_response(task: Task) -> dict:
     }
 
 
-@app.post("/exec")
-def execute_command(req: CodeExecutionRequest):
+def _start_task(command: str) -> str:
     gc_tasks(reserve_slot=True)
     with tasks_lock:
         if len(tasks) >= MAX_TRACKED_TASKS:
             raise HTTPException(status_code=429, detail="Too many active tasks")
         task_id = str(uuid.uuid4())
-        tasks[task_id] = Task(task_id, req.command, SERVER_ROOT)
-    return {"task_id": task_id}
+        tasks[task_id] = Task(task_id, command, SERVER_ROOT)
+    return task_id
 
 
-@app.get("/task/{task_id}")
-async def get_task_status(task_id: str, wait: float = Query(0.0, ge=0.0, le=MAX_POLL_WAIT_SECONDS)):
+async def _poll_task(task_id: str, wait: float = 0.0) -> dict:
     global _active_pollers
     with tasks_lock:
         task = tasks.get(task_id)
@@ -555,6 +560,16 @@ async def get_task_status(task_id: str, wait: float = Query(0.0, ge=0.0, le=MAX_
                 _active_pollers -= 1
 
     return await asyncio.to_thread(_read_task_response, task)
+
+
+@app.post("/exec")
+def execute_command(req: CodeExecutionRequest):
+    return {"task_id": _start_task(req.command)}
+
+
+@app.get("/task/{task_id}")
+async def get_task_status(task_id: str, wait: float = Query(0.0, ge=0.0, le=MAX_POLL_WAIT_SECONDS)):
+    return await _poll_task(task_id, wait)
 
 
 def ensure_cloudflared_binary():
@@ -867,6 +882,42 @@ def start_cloudflare_tunnel():
                 return proc
             time.sleep(0.1)
     return proc
+
+
+def setup_mcp_server():
+    """Conditionally mount the Google OAuth-protected MCP server at /mcp."""
+    global _mcp_enabled, _mcp_oauth_paths
+    from rctl.rctl_mcp import build_mcp_app
+
+    result = build_mcp_app(
+        load_mcp_config(),
+        start_task_fn=_start_task,
+        get_task_fn=_poll_task,
+    )
+    if result is None:
+        _mcp_enabled = False
+        _mcp_oauth_paths = frozenset()
+        return None
+
+    mcp_app, oauth_paths = result
+    _mcp_oauth_paths = frozenset(oauth_paths)
+    _mcp_enabled = True
+
+    previous_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def _combined_lifespan(target_app):
+        async with previous_lifespan(target_app):
+            async with mcp_app.router.lifespan_context(mcp_app):
+                yield
+
+    app.router.lifespan_context = _combined_lifespan
+    app.mount("/", mcp_app)
+    print("MCP server enabled at /mcp with Google OAuth 2.1.")
+    return mcp_app
+
+
+setup_mcp_server()
 
 
 def run_api_server():

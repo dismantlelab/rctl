@@ -335,6 +335,69 @@ def load_server_config() -> Dict[str, str]:
     }
 
 
+def load_mcp_config() -> Dict[str, str]:
+    """Load Google OAuth settings required to enable the optional MCP server."""
+    keys = (
+        "GOOGLE_OAUTH_CLIENT_ID",
+        "GOOGLE_OAUTH_CLIENT_SECRET",
+        "PUBLIC_URL",
+        "MCP_ALLOWED_EMAILS",
+    )
+    runtime_env = get_runtime_env()
+
+    if runtime_env == "kaggle":
+        values = {k: os.environ.get(k, "").strip() for k in keys}
+        try:
+            from kaggle_secrets import UserSecretsClient  # type: ignore
+
+            secrets_client = UserSecretsClient()
+            for key in keys:
+                if not values[key]:
+                    values[key] = (secrets_client.get_secret(key) or "").strip()
+        except Exception as exc:
+            print(
+                f"Warning: failed to load MCP OAuth Kaggle Secrets ({type(exc).__name__}).",
+                file=sys.stderr,
+            )
+        # Only fall back to dataset secrets when client secret isn't already from a higher-trust source.
+        if not values["GOOGLE_OAUTH_CLIENT_SECRET"] and not any(values[k] for k in ("GOOGLE_OAUTH_CLIENT_ID", "MCP_ALLOWED_EMAILS")):
+            dataset_secrets = _load_kaggle_dataset_secrets("rctl-secrets.json")
+            for key in keys:
+                if not values[key]:
+                    values[key] = dataset_secrets.get(key, "").strip()
+        return values
+
+    if runtime_env == "colab":
+        values = {k: os.environ.get(k, "").strip() for k in keys}
+        try:
+            from google.colab import userdata  # type: ignore
+
+            for key in keys:
+                if not values[key]:
+                    values[key] = (userdata.get(key) or "").strip()
+        except Exception as exc:
+            print(
+                f"Warning: failed to load MCP OAuth Colab Secrets ({type(exc).__name__}).",
+                file=sys.stderr,
+            )
+        return values
+
+    env_file = _find_env_file()
+    parsed = _parse_env_file(env_file) if env_file else {}
+    env_values = {k: os.environ.get(k, "").strip() for k in keys}
+    if env_values["GOOGLE_OAUTH_CLIENT_SECRET"]:
+        # Avoid mixing env client secret with lower-trust .env allowlist, client ID, or redirect URL.
+        for key in ("GOOGLE_OAUTH_CLIENT_ID", "PUBLIC_URL", "MCP_ALLOWED_EMAILS"):
+            if not env_values[key] and parsed.get(key, "").strip():
+                print(
+                    f"Warning: ignoring {key} from .env because GOOGLE_OAUTH_CLIENT_SECRET "
+                    "is set in the environment.",
+                    file=sys.stderr,
+                )
+        return env_values
+    return {k: env_values[k] or parsed.get(k, "").strip() for k in keys}
+
+
 def load_config(start_dir: Optional[str | os.PathLike[str]] = None) -> Dict[str, str]:
     env_file = _find_env_file(start_dir)
     if env_file is None and start_dir is None:
