@@ -6,8 +6,10 @@ import fnmatch
 import io
 import os
 import re
+import shlex
 import stat
 import sys
+import tempfile
 import time
 import uuid
 import zipfile
@@ -41,7 +43,7 @@ _WINDOWS_RESERVED_NAMES = {
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
-_BUILTIN_COMMANDS = ("sync", "clear", "exit", "quit")
+_BUILTIN_COMMANDS = ("sync", "logs", "upload", "download", "clear", "exit", "quit")
 _DANGEROUS_ESCAPE_RE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC (e.g., OSC 52 clipboard, title)
     r"|\x1b[PX^_].*?\x1b\\"  # DCS, SOS, PM, APC
@@ -275,9 +277,28 @@ def main():
 
     endpoint = f"{SERVER_URL}/exec"
     if len(sys.argv) > 1:
-        full_command = " ".join(sys.argv[1:])
-        if full_command.lower() == "sync":
+        first_arg = sys.argv[1].lower()
+        if len(sys.argv) == 2 and first_arg == "sync":
             sys.exit(0 if sync_repository() else 1)
+        if first_arg == "logs":
+            try:
+                source, lines = _parse_logs_args(sys.argv[2:])
+            except ValueError as exc:
+                print(f"Error: {exc}")
+                sys.exit(1)
+            sys.exit(0 if fetch_logs(source=source, lines=lines) else 1)
+        if first_arg == "upload":
+            if len(sys.argv) != 4:
+                print("Usage: rctl_cli upload <local_path> <remote_path>")
+                sys.exit(1)
+            sys.exit(0 if upload_file(sys.argv[2], sys.argv[3]) else 1)
+        if first_arg == "download":
+            if len(sys.argv) not in (3, 4):
+                print("Usage: rctl_cli download <remote_path> [local_path]")
+                sys.exit(1)
+            local_dest = sys.argv[3] if len(sys.argv) == 4 else None
+            sys.exit(0 if download_file(sys.argv[2], local_dest) else 1)
+        full_command = " ".join(sys.argv[1:])
         task_id = send_command(full_command, endpoint)
         if task_id:
             result = poll_task(task_id, SERVER_URL)
@@ -366,6 +387,209 @@ def poll_task(task_id: str, server_url: str):
         except Exception as exc:
             print(f"\n[Client Error] Connection lost: {exc}")
             return None
+
+
+def _extract_error_detail(response) -> str:
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            detail = payload.get("detail") or payload.get("error") or payload.get("message")
+            if isinstance(detail, str) and detail.strip():
+                return _sanitize_terminal_output(detail.strip(), is_tty=False)[:200]
+    except Exception:
+        pass
+    return ""
+
+
+def _validate_remote_file_path(remote_path: str) -> str:
+    if (
+        not isinstance(remote_path, str)
+        or not remote_path
+        or len(remote_path) > 512
+        or "\x00" in remote_path
+        or "\\" in remote_path
+        or remote_path.startswith("/")
+        or remote_path.endswith("/")
+        or re.match(r"^[A-Za-z]:", remote_path)
+    ):
+        raise ValueError("Remote path must be a relative POSIX file path")
+    parts = remote_path.split("/")
+    for part in parts:
+        if not part or part in {".", ".."} or ":" in part or part.endswith((".", " ")):
+            raise ValueError("Remote path contains invalid segments")
+        if part.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+            raise ValueError("Remote path uses a reserved device name")
+    return "/".join(parts)
+
+
+def _parse_logs_args(args: list[str]) -> tuple[str, int]:
+    source = "server"
+    lines = 100
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        if token in {"--lines", "-n"}:
+            if idx + 1 >= len(args):
+                raise ValueError("Missing value for --lines")
+            try:
+                lines = int(args[idx + 1])
+            except ValueError as exc:
+                raise ValueError("--lines must be an integer") from exc
+            idx += 2
+        elif token.lower() in {"server", "tunnel"}:
+            source = token.lower()
+            idx += 1
+        else:
+            try:
+                lines = int(token)
+                idx += 1
+            except ValueError as exc:
+                raise ValueError("Usage: logs [server|tunnel] [--lines N]") from exc
+    if not (1 <= lines <= 500):
+        raise ValueError("--lines must be between 1 and 500")
+    return (source, lines)
+
+
+def fetch_logs(source: str = "server", lines: int = 100) -> bool:
+    src = (source or "server").strip().lower()
+    if src not in {"server", "tunnel"}:
+        print("Error: log source must be 'server' or 'tunnel'.")
+        return False
+    count = max(1, min(int(lines), 500))
+    try:
+        with _get_session().get(
+            f"{SERVER_URL}/logs",
+            params={"source": src, "lines": count},
+            headers={"X-Auth-Token": AUTH_TOKEN},
+            timeout=15,
+            allow_redirects=False,
+        ) as response:
+            if 300 <= response.status_code < 400:
+                print(f"[Client Error] Refusing redirect from server (HTTP {response.status_code})")
+                return False
+            if response.status_code != 200:
+                detail = _extract_error_detail(response)
+                suffix = f": {detail}" if detail else ""
+                print(f"Failed to fetch logs: HTTP {response.status_code}{suffix}")
+                return False
+            data = response.json()
+            text = data.get("text", "")
+            if text:
+                print(_sanitize_terminal_output(text, sys.stdout.isatty()))
+            else:
+                print(f"(No {src} logs yet.)")
+            return True
+    except requests.RequestException as exc:
+        print(f"Connection failed while fetching logs: {exc}")
+        return False
+
+
+def upload_file(local_path: str, remote_path: str) -> bool:
+    try:
+        normalized_remote = _validate_remote_file_path(remote_path)
+    except ValueError as exc:
+        print(f"Upload failed: {exc}")
+        return False
+    if not os.path.isfile(local_path):
+        print(f"Upload failed: local file not found: {local_path}")
+        return False
+    try:
+        file_size = os.path.getsize(local_path)
+    except OSError as exc:
+        print(f"Upload failed: {exc}")
+        return False
+    if file_size > MAX_UPLOAD_BYTES:
+        print("Upload failed: file exceeds upload size limit")
+        return False
+
+    basename = normalized_remote.rsplit("/", 1)[-1]
+    try:
+        with open(local_path, "rb") as fh, _get_session().post(
+            f"{SERVER_URL}/files/upload",
+            params={"path": normalized_remote},
+            files={"file": (basename, fh, "application/octet-stream")},
+            headers={"X-Auth-Token": AUTH_TOKEN},
+            timeout=60,
+            allow_redirects=False,
+        ) as response:
+            if 300 <= response.status_code < 400:
+                print(f"Upload failed: refusing redirect from server (HTTP {response.status_code})")
+                return False
+            if response.status_code != 200:
+                detail = _extract_error_detail(response)
+                suffix = f": {detail}" if detail else ""
+                print(f"Upload failed: HTTP {response.status_code}{suffix}")
+                return False
+            result = response.json()
+            print(f"Uploaded '{result.get('path', normalized_remote)}' ({result.get('size', file_size)} bytes).")
+            return True
+    except (requests.RequestException, OSError) as exc:
+        print(f"Upload failed: {exc}")
+        return False
+
+
+def download_file(remote_path: str, local_path: Optional[str] = None) -> bool:
+    try:
+        normalized_remote = _validate_remote_file_path(remote_path)
+    except ValueError as exc:
+        print(f"Download failed: {exc}")
+        return False
+
+    if local_path is None:
+        dest_path = normalized_remote.rsplit("/", 1)[-1]
+    else:
+        dest_path = local_path
+    dest_abs = os.path.abspath(dest_path)
+    if os.path.isdir(dest_abs):
+        dest_abs = os.path.join(dest_abs, normalized_remote.rsplit("/", 1)[-1])
+    dest_dir = os.path.dirname(dest_abs) or "."
+    if not os.path.isdir(dest_dir):
+        print(f"Download failed: local directory does not exist: {dest_dir}")
+        return False
+
+    tmp_path = None
+    try:
+        with _get_session().get(
+            f"{SERVER_URL}/files/download",
+            params={"path": normalized_remote},
+            headers={"X-Auth-Token": AUTH_TOKEN},
+            timeout=60,
+            stream=True,
+            allow_redirects=False,
+        ) as response:
+            if 300 <= response.status_code < 400:
+                print(f"Download failed: refusing redirect from server (HTTP {response.status_code})")
+                return False
+            if response.status_code != 200:
+                detail = _extract_error_detail(response)
+                suffix = f": {detail}" if detail else ""
+                print(f"Download failed: HTTP {response.status_code}{suffix}")
+                return False
+            tmp_fd, tmp_path = tempfile.mkstemp(prefix=".rctl_dl_", dir=dest_dir)
+            if hasattr(os, "fchmod"):
+                os.fchmod(tmp_fd, 0o600)
+            total = 0
+            with os.fdopen(tmp_fd, "wb") as out_file:
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_UPLOAD_BYTES:
+                        raise ValueError("Downloaded file exceeds size limit")
+                    out_file.write(chunk)
+            os.replace(tmp_path, dest_abs)
+            tmp_path = None
+            print(f"Downloaded '{normalized_remote}' to '{dest_path}' ({total} bytes).")
+            return True
+    except (requests.RequestException, OSError, ValueError) as exc:
+        print(f"Download failed: {exc}")
+        return False
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def sync_repository():
@@ -464,7 +688,9 @@ def sync_repository():
                 print(f"Sync failed: refusing redirect from server (HTTP {response.status_code})")
                 return False
             if response.status_code != 200:
-                print(f"Sync failed: HTTP {response.status_code}")
+                detail = _extract_error_detail(response)
+                suffix = f": {detail}" if detail else ""
+                print(f"Sync failed: HTTP {response.status_code}{suffix}")
                 return False
             result = response.json()
             if result.get("status") == "success":
@@ -497,6 +723,38 @@ def start_interactive_shell():
                 if command.lower() == "sync":
                     sync_repository()
                     continue
+                if command.split(None, 1)[0].lower() in {"logs", "upload", "download"}:
+                    try:
+                        tokens = shlex.split(command, posix=(os.name != "nt"))
+                        if os.name == "nt":
+                            tokens = [
+                                t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in {'"', "'"} else t
+                                for t in tokens
+                            ]
+                    except ValueError as exc:
+                        print(f"Error: {exc}")
+                        continue
+                    action = tokens[0].lower()
+                    if action == "logs":
+                        try:
+                            source, lines = _parse_logs_args(tokens[1:])
+                        except ValueError as exc:
+                            print(f"Error: {exc}")
+                            continue
+                        fetch_logs(source=source, lines=lines)
+                        continue
+                    if action == "upload":
+                        if len(tokens) != 3:
+                            print("Usage: upload <local_path> <remote_path>")
+                            continue
+                        upload_file(tokens[1], tokens[2])
+                        continue
+                    if action == "download":
+                        if len(tokens) not in (2, 3):
+                            print("Usage: download <remote_path> [local_path]")
+                            continue
+                        download_file(tokens[1], tokens[2] if len(tokens) == 3 else None)
+                        continue
                 task_id = send_command(command, endpoint)
                 if task_id:
                     poll_task(task_id, SERVER_URL)

@@ -2,9 +2,11 @@
 import asyncio
 import atexit
 import codecs
+from collections import deque
 from contextlib import asynccontextmanager
 import hmac
 import io
+import logging
 import os
 import re
 import shutil
@@ -17,11 +19,12 @@ import threading
 import time
 import uuid
 import zipfile
+from urllib.parse import quote
 import urllib.request
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 import nest_asyncio
 import uvicorn
@@ -67,6 +70,24 @@ nest_asyncio.apply()
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
+MAX_COMMAND_LENGTH = 131_072
+MAX_LOG_ENTRIES = 1000
+MAX_LOG_LINES = 500
+MAX_LOG_TAIL_BYTES = 256 * 1024
+MAX_FILE_PATH_LENGTH = 512
+_PROTECTED_FILE_NAMES = {
+    ".env",
+    "rctl-secrets.json",
+    "cloudflared",
+    "cloudflared.exe",
+    "tunnel.log",
+}
+_RUNNING_PACKAGE_DIR = os.path.dirname(os.path.realpath(__file__))
+_log_buffer: deque[str] = deque(maxlen=MAX_LOG_ENTRIES)
+_log_lock = threading.Lock()
+_SECRET_HEADER_RE = re.compile(
+    r"(?i)(authorization:\s*bearer\s+|x-auth-token:\s*|bearer\s+|--token[=\s]+)\S+"
+)
 TASK_TIMEOUT_SECONDS = 300
 MAX_TASK_AGE_SECONDS = 3600
 MAX_TRACKED_TASKS = 100
@@ -88,18 +109,58 @@ class _UploadTooLargeError(Exception):
     pass
 
 
+class _RingBufferLogHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+            _append_server_log(msg)
+        except Exception:
+            pass
+
+
+def _redact_secrets(text: str) -> str:
+    if not text:
+        return ""
+    redacted = _SECRET_HEADER_RE.sub(r"\1<redacted>", text)
+    for secret_val in (AUTH_TOKEN, CF_TUNNEL_TOKEN):
+        if secret_val:
+            redacted = redacted.replace(secret_val, "<redacted>")
+    return redacted
+
+
+def _append_server_log(message: str) -> None:
+    safe_msg = _redact_secrets(str(message)).rstrip("\r\n")
+    with _log_lock:
+        _log_buffer.append(safe_msg)
+
+
+def _install_log_capture() -> None:
+    handler = _RingBufferLogHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    for logger_name in ("rctl", "uvicorn", "uvicorn.error", "uvicorn.access", "mcp"):
+        target_logger = logging.getLogger(logger_name)
+        if not any(isinstance(h, _RingBufferLogHandler) for h in target_logger.handlers):
+            target_logger.addHandler(handler)
+            if target_logger.level == logging.NOTSET:
+                target_logger.setLevel(logging.INFO)
+
+
+_install_log_capture()
+
+
 class UploadSizeLimitMiddleware:
-    """Reject oversized POST /upload/* requests before multipart parsing buffers them."""
+    """Reject oversized upload requests before multipart parsing buffers them."""
 
     def __init__(self, asgi_app, max_bytes: int):
         self.asgi_app = asgi_app
         self.max_bytes = max_bytes
 
     async def __call__(self, scope, receive, send):
+        req_path = scope.get("path", "")
         if (
             scope.get("type") != "http"
             or scope.get("method") != "POST"
-            or not scope.get("path", "").startswith("/upload/")
+            or not (req_path.startswith("/upload/") or req_path == "/files/upload")
         ):
             await self.asgi_app(scope, receive, send)
             return
@@ -173,6 +234,7 @@ async def enforce_auth_token(request, call_next):
     if not supplied or not hmac.compare_digest(
         supplied.encode("utf-8"), AUTH_TOKEN.encode("utf-8")
     ):
+        _append_server_log(f"WARNING rctl.auth: unauthorized request to {request.url.path}")
         return JSONResponse(status_code=401, content={"error": "Unauthorized"})
     return await call_next(request)
 
@@ -247,7 +309,7 @@ def _terminate_process_tree(proc: subprocess.Popen) -> None:
 
 
 class CodeExecutionRequest(BaseModel):
-    command: str = Field(..., min_length=1, max_length=4096)
+    command: str = Field(..., min_length=1, max_length=MAX_COMMAND_LENGTH)
 
 
 class Task:
@@ -261,6 +323,7 @@ class Task:
         self.lock = threading.Lock()
         self.stdout_path = os.path.join(task_dir, f"{task_id}.stdout")
         self.stderr_path = os.path.join(task_dir, f"{task_id}.stderr")
+        self.script_path = os.path.join(task_dir, f"{task_id}.sh") if os.name != "nt" else None
         self.stdout_file = None
         self.stderr_file = None
         open_flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
@@ -275,28 +338,35 @@ class Task:
                 os.fchmod(stderr_fd, 0o600)
             self.stderr_file = os.fdopen(stderr_fd, "wb+")
 
-            if os.name != "nt":
-                full_command = (
-                    f"{command}\n"
-                    f"__rctl_rc=$?\n"
-                    f"printf '\\n{self.cwd_marker}%s\\n' \"$PWD\"\n"
-                    f"exit \"$__rctl_rc\""
-                )
-            else:
-                full_command = command
             popen_kwargs = {
-                "shell": True,
-                "executable": "/bin/bash" if os.name != "nt" else None,
                 "stdout": self.stdout_file,
                 "stderr": self.stderr_file,
                 "cwd": cwd,
                 "env": _scrubbed_env(),
             }
-            if os.name == "nt":
-                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            else:
+            if os.name != "nt":
+                # Normalize CRLF so multiline heredocs (e.g. cat << 'EOF') terminate cleanly,
+                # and run via a 0o600 script file to avoid Linux MAX_ARG_STRLEN (E2BIG) limits.
+                normalized_cmd = command.replace("\r\n", "\n")
+                full_command = (
+                    f"{normalized_cmd}\n"
+                    f"__rctl_rc=$?\n"
+                    f"printf '\\n{self.cwd_marker}%s\\n' \"$PWD\"\n"
+                    f"exit \"$__rctl_rc\"\n"
+                )
+                script_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                script_fd = os.open(self.script_path, script_flags, 0o600)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(script_fd, 0o600)
+                with os.fdopen(script_fd, "w", encoding="utf-8", newline="\n") as script_file:
+                    script_file.write(full_command)
+                popen_kwargs["shell"] = False
                 popen_kwargs["start_new_session"] = True
-            self.proc = subprocess.Popen(full_command, **popen_kwargs)
+                self.proc = subprocess.Popen(["/bin/bash", self.script_path], **popen_kwargs)
+            else:
+                popen_kwargs["shell"] = True
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                self.proc = subprocess.Popen(command, **popen_kwargs)
         except Exception:
             self.cleanup_files()
             raise
@@ -311,7 +381,15 @@ class Task:
         self.cwd_parsed = False
         self.exit_code = None
 
+    def _remove_script_file(self):
+        if self.script_path:
+            try:
+                os.remove(self.script_path)
+            except FileNotFoundError:
+                pass
+
     def _close_output_files(self):
+        self._remove_script_file()
         for handle in (self.stdout_file, self.stderr_file):
             if handle is None:
                 continue
@@ -803,6 +881,7 @@ async def upload_file(project_name: str, file: UploadFile = File(...)):
 
     try:
         await asyncio.to_thread(_extract_upload_stream, file.file, dest_dir)
+        _append_server_log(f"INFO rctl.upload: extracted project '{project_name}'")
         return {"status": "success", "message": f"Extracted project '{project_name}'"}
     except (zipfile.BadZipFile, zipfile.LargeZipFile):
         raise HTTPException(status_code=400, detail="Invalid ZIP archive")
@@ -812,6 +891,217 @@ async def upload_file(project_name: str, file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Unsupported or encrypted ZIP archive")
     finally:
         await file.close()
+
+
+def _resolve_server_file_path(rel_path: str, *, for_write: bool) -> tuple[str, list[str]]:
+    if (
+        not isinstance(rel_path, str)
+        or not rel_path
+        or len(rel_path) > MAX_FILE_PATH_LENGTH
+        or "\x00" in rel_path
+        or "\\" in rel_path
+        or os.path.isabs(rel_path)
+        or re.match(r"^[A-Za-z]:", rel_path)
+    ):
+        raise ValueError("Invalid file path")
+    if rel_path.endswith("/"):
+        raise ValueError("Path must refer to a file, not a directory")
+
+    raw_parts = rel_path.split("/")
+    parts: list[str] = []
+    for part in raw_parts:
+        if not part or part in {".", ".."}:
+            raise ValueError("Invalid file path")
+        if ":" in part or part.endswith((".", " ")):
+            raise ValueError("Invalid file path")
+        if part.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+            raise ValueError("Reserved filename is not allowed")
+        parts.append(part)
+
+    first_lower = parts[0].lower()
+    base_lower = parts[-1].lower()
+    if (
+        first_lower == "tasks"
+        or base_lower in _PROTECTED_FILE_NAMES
+        or base_lower.startswith(".env.")
+    ):
+        raise ValueError("Access to protected server file is denied")
+
+    server_root_real = os.path.realpath(SERVER_ROOT)
+    target = _ensure_no_symlink_components(server_root_real, parts)
+    if target == server_root_real or not target.startswith(server_root_real + os.sep):
+        raise ValueError("Invalid file path")
+
+    if for_write:
+        target_real = os.path.realpath(target)
+        if (
+            target_real == _RUNNING_PACKAGE_DIR
+            or target_real.startswith(_RUNNING_PACKAGE_DIR + os.sep)
+        ):
+            raise ValueError("Refusing to overwrite running rctl package files")
+    return (target, parts)
+
+
+def _write_server_file_stream(rel_path: str, stream) -> tuple[str, int]:
+    target, parts = _resolve_server_file_path(rel_path, for_write=True)
+    server_root_real = os.path.realpath(SERVER_ROOT)
+    parent_dir = (
+        _ensure_no_symlink_components(server_root_real, parts[:-1])
+        if len(parts) > 1
+        else server_root_real
+    )
+    if os.path.exists(parent_dir) and not os.path.isdir(parent_dir):
+        raise ValueError("Parent path is not a directory")
+    os.makedirs(parent_dir, mode=0o700, exist_ok=True)
+    if os.path.isdir(target):
+        raise ValueError("Destination path is a directory")
+
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".rctl_file_", dir=parent_dir)
+    total = 0
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(tmp_fd, 0o600)
+        with os.fdopen(tmp_fd, "wb") as out_file:
+            while chunk := stream.read(EXTRACT_CHUNK_BYTES):
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise ValueError("File exceeds upload size limit")
+                out_file.write(chunk)
+        # Re-check symlinks immediately before atomic replace.
+        _ensure_no_symlink_components(server_root_real, parts)
+        if os.path.isdir(target):
+            raise ValueError("Destination path is a directory")
+        os.replace(tmp_path, target)
+        _append_server_log(f"INFO rctl.files: uploaded '{'/'.join(parts)}' ({total} bytes)")
+        return ("/".join(parts), total)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _write_server_file_bytes(rel_path: str, data: bytes) -> tuple[str, int]:
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise ValueError("File exceeds upload size limit")
+    return _write_server_file_stream(rel_path, io.BytesIO(data))
+
+
+def _open_server_file_for_read(rel_path: str):
+    target, parts = _resolve_server_file_path(rel_path, for_write=False)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(target, flags)
+    except FileNotFoundError:
+        raise FileNotFoundError("File not found")
+    except OSError as exc:
+        raise ValueError("Cannot open requested file") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Requested path is not a regular file")
+        if st.st_size > MAX_UPLOAD_BYTES:
+            raise ValueError("File exceeds download size limit")
+        return os.fdopen(fd, "rb"), "/".join(parts), st.st_size
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _read_server_file_bytes(rel_path: str, max_bytes: int) -> tuple[str, bytes]:
+    handle, normalized_path, file_size = _open_server_file_for_read(rel_path)
+    with handle:
+        if file_size > max_bytes:
+            raise ValueError(f"File exceeds {max_bytes} byte limit; use rctl_cli download instead")
+        data = handle.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"File exceeds {max_bytes} byte limit; use rctl_cli download instead")
+    _append_server_log(f"INFO rctl.files: read '{normalized_path}' ({len(data)} bytes)")
+    return (normalized_path, data)
+
+
+def _get_logs(source: str = "server", lines: int = 100) -> dict:
+    src = (source or "server").strip().lower()
+    if src not in {"server", "tunnel"}:
+        raise ValueError("source must be 'server' or 'tunnel'")
+    count = max(1, min(int(lines), MAX_LOG_LINES))
+
+    if src == "server":
+        with _log_lock:
+            entries = list(_log_buffer)[-count:]
+        return {"source": "server", "lines": entries, "text": "\n".join(entries)}
+
+    tunnel_log = os.path.join(SERVER_ROOT, "tunnel.log")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tunnel_log, flags)
+    except FileNotFoundError:
+        return {"source": "tunnel", "lines": [], "text": ""}
+    except OSError as exc:
+        raise ValueError("Cannot open tunnel log") from exc
+    with os.fdopen(fd, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        file_size = f.tell()
+        f.seek(max(0, file_size - MAX_LOG_TAIL_BYTES))
+        raw = f.read().decode("utf-8", errors="replace")
+    safe_lines = [_redact_secrets(line) for line in raw.splitlines()[-count:]]
+    return {"source": "tunnel", "lines": safe_lines, "text": "\n".join(safe_lines)}
+
+
+@app.get("/logs")
+def get_logs_endpoint(
+    source: str = Query("server"),
+    lines: int = Query(100, ge=1, le=MAX_LOG_LINES),
+):
+    try:
+        return _get_logs(source=source, lines=lines)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/files/upload")
+async def upload_single_file(
+    path: str = Query(..., min_length=1, max_length=MAX_FILE_PATH_LENGTH),
+    file: UploadFile = File(...),
+):
+    try:
+        normalized_path, size = await asyncio.to_thread(_write_server_file_stream, path, file.file)
+        return {"status": "success", "path": normalized_path, "size": size}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        await file.close()
+
+
+@app.get("/files/download")
+def download_single_file(
+    path: str = Query(..., min_length=1, max_length=MAX_FILE_PATH_LENGTH),
+):
+    try:
+        handle, normalized_path, file_size = _open_server_file_for_read(path)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="File not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    filename = normalized_path.rsplit("/", 1)[-1]
+    _append_server_log(f"INFO rctl.files: downloading '{normalized_path}' ({file_size} bytes)")
+
+    def _stream():
+        with handle:
+            while chunk := handle.read(EXTRACT_CHUNK_BYTES):
+                yield chunk
+
+    return StreamingResponse(
+        _stream(),
+        media_type="application/octet-stream",
+        headers={
+            "Content-Length": str(file_size),
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 _tunnel_proc = None
@@ -893,10 +1183,14 @@ def setup_mcp_server():
         load_mcp_config(),
         start_task_fn=_start_task,
         get_task_fn=_poll_task,
+        get_logs_fn=_get_logs,
+        upload_file_fn=_write_server_file_bytes,
+        download_file_fn=_read_server_file_bytes,
     )
     if result is None:
         _mcp_enabled = False
         _mcp_oauth_paths = frozenset()
+        _append_server_log("INFO rctl.mcp: MCP server skipped")
         return None
 
     mcp_app, oauth_paths = result
@@ -913,6 +1207,7 @@ def setup_mcp_server():
 
     app.router.lifespan_context = _combined_lifespan
     app.mount("/", mcp_app)
+    _append_server_log("INFO rctl.mcp: MCP server enabled at /mcp with Google OAuth 2.1")
     print("MCP server enabled at /mcp with Google OAuth 2.1.")
     return mcp_app
 

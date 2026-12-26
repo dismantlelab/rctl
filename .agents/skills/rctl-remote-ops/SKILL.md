@@ -57,7 +57,18 @@ Excluded automatically by `sync_repository()`:
 - Secrets & keys: `.env`, `.env.*`, `credentials`, `credentials.json`, `id_rsa`, `id_dsa`, `id_ed25519`, `id_ecdsa`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`, `*.jks`
 - Symlinks and any single file or total archive exceeding `100 MiB` (`MAX_UPLOAD_BYTES`)
 
-### 3. Interactive Shell
+### 3. Inspect Logs and Transfer Files
+
+```powershell
+rctl_cli logs server --lines 100
+rctl_cli logs tunnel --lines 50
+rctl_cli upload local_file.bin my_project/remote_file.bin
+rctl_cli download my_project/output.csv local_output.csv
+```
+
+Logs redact `AUTH_TOKEN`, `CF_TUNNEL_TOKEN`, bearer headers, and `--token` values. Single-file transfers are jailed strictly under `SERVER_ROOT` (blocking symlinks, `tasks/`, `.env*`, `rctl-secrets.json`, `tunnel.log`, and `cloudflared`) and capped at `100 MiB`.
+
+### 4. Interactive Shell
 
 ```powershell
 rctl_cli
@@ -66,6 +77,9 @@ rctl_cli
 Built-in shell commands:
 
 - `sync`: Upload the current directory to `<SERVER_ROOT>/<PROJECT_NAME>/`
+- `logs [server|tunnel] [--lines N]`: View recent redacted server or tunnel logs
+- `upload <local_path> <remote_path>`: Upload a single file under `SERVER_ROOT`
+- `download <remote_path> [local_path]`: Download a single file from `SERVER_ROOT`
 - `clear`: Clear the terminal screen
 - `exit` / `quit`: Close the shell
 

@@ -525,6 +525,271 @@ class McpOAuthIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(revoked_ref.status_code, 400)
 
+    def test_run_command_supports_long_multiline_heredoc_and_reports_clear_limit_error(self):
+        from starlette.testclient import TestClient
+
+        captured_commands: list[str] = []
+
+        async def fake_poll(task_id: str, wait: float):
+            return {
+                "completed": True,
+                "exit_code": 0,
+                "stdout": "heredoc-ok\n",
+                "stderr": "",
+                "cwd": "/content",
+            }
+
+        async def fake_exchange(code: str) -> str:
+            return self._sign_google_id_token(nonce=last_nonce["value"])
+
+        last_nonce = {"value": ""}
+        cfg = {
+            "GOOGLE_OAUTH_CLIENT_ID": "google-client-id",
+            "GOOGLE_OAUTH_CLIENT_SECRET": "google-client-secret",
+            "PUBLIC_URL": "https://rctl.example.com",
+            "MCP_ALLOWED_EMAILS": "admin@example.com",
+        }
+        mcp_app, _ = rctl_mcp.build_mcp_app(
+            cfg,
+            start_task_fn=lambda cmd: (captured_commands.append(cmd) or "11111111-1111-4111-8111-111111111111"),
+            get_task_fn=fake_poll,
+            jwks_client=self._fake_jwks_client(),
+            token_exchange_fn=fake_exchange,
+        )
+
+        with TestClient(mcp_app, base_url="https://rctl.example.com") as client:
+            reg = client.post(
+                "/register",
+                json={"redirect_uris": ["http://127.0.0.1:9999/cb"], "token_endpoint_auth_method": "none"},
+            ).json()
+            verifier, challenge = _pkce_pair()
+            auth_r = client.get(
+                "/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": reg["client_id"],
+                    "redirect_uri": "http://127.0.0.1:9999/cb",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                },
+                follow_redirects=False,
+            )
+            gp = parse_qs(urlparse(auth_r.headers["location"]).query)
+            last_nonce["value"] = gp["nonce"][0]
+            cb = client.get(
+                "/oauth/callback",
+                params={"code": "g-ok", "state": gp["state"][0]},
+                follow_redirects=False,
+            )
+            mcp_code = parse_qs(urlparse(cb.headers["location"]).query)["code"][0]
+            tok = client.post(
+                "/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": mcp_code,
+                    "redirect_uri": "http://127.0.0.1:9999/cb",
+                    "client_id": reg["client_id"],
+                    "code_verifier": verifier,
+                },
+            ).json()["access_token"]
+
+            headers = {
+                "Authorization": f"Bearer {tok}",
+                "Accept": "application/json, text/event-stream",
+            }
+            init = client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1.0"},
+                    },
+                },
+            )
+            headers["Mcp-Session-Id"] = init.headers["mcp-session-id"]
+            client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+            heredoc = "cat << 'EOF' > /tmp/app.py\r\n" + ("print('hello world')\r\n" * 400) + "EOF\r\n"
+            self.assertGreater(len(heredoc), 4096)
+            res = client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "run_command", "arguments": {"command": heredoc}},
+                },
+            )
+            self.assertEqual(res.status_code, 200)
+            self.assertIn('"isError":false', res.text)
+            self.assertEqual(captured_commands[0], heredoc)
+
+            oversized = "x" * (rctl_mcp.MAX_COMMAND_LENGTH + 1)
+            res_big = client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "run_command", "arguments": {"command": oversized}},
+                },
+            )
+            self.assertEqual(res_big.status_code, 200)
+            self.assertIn('"isError":true', res_big.text)
+            self.assertIn(f"1..{rctl_mcp.MAX_COMMAND_LENGTH}", res_big.text)
+
+    def test_mcp_logs_and_file_transfer_tools(self):
+        import base64 as b64
+        from starlette.testclient import TestClient
+
+        stored: dict[str, bytes] = {}
+        last_nonce = {"value": ""}
+
+        async def fake_exchange(code: str) -> str:
+            return self._sign_google_id_token(nonce=last_nonce["value"])
+
+        async def fake_poll(task_id: str, wait: float):
+            return {"completed": True, "exit_code": 0, "stdout": "", "stderr": "", "cwd": "/content"}
+
+        def fake_logs(source: str, lines: int):
+            if source not in {"server", "tunnel"}:
+                raise ValueError("invalid source")
+            return {"source": source, "lines": [f"line-{lines}"], "text": f"line-{lines}"}
+
+        def fake_upload(path: str, data: bytes):
+            if ".." in path:
+                raise ValueError("Invalid file path")
+            stored[path] = data
+            return (path, len(data))
+
+        def fake_download(path: str, max_bytes: int):
+            if path not in stored:
+                raise FileNotFoundError("File not found")
+            data = stored[path]
+            if len(data) > max_bytes:
+                raise ValueError("File exceeds limit")
+            return (path, data)
+
+        cfg = {
+            "GOOGLE_OAUTH_CLIENT_ID": "google-client-id",
+            "GOOGLE_OAUTH_CLIENT_SECRET": "google-client-secret",
+            "PUBLIC_URL": "https://rctl.example.com",
+            "MCP_ALLOWED_EMAILS": "admin@example.com",
+        }
+        mcp_app, _ = rctl_mcp.build_mcp_app(
+            cfg,
+            start_task_fn=lambda cmd: "11111111-1111-4111-8111-111111111111",
+            get_task_fn=fake_poll,
+            get_logs_fn=fake_logs,
+            upload_file_fn=fake_upload,
+            download_file_fn=fake_download,
+            jwks_client=self._fake_jwks_client(),
+            token_exchange_fn=fake_exchange,
+        )
+
+        with TestClient(mcp_app, base_url="https://rctl.example.com") as client:
+            reg = client.post(
+                "/register",
+                json={"redirect_uris": ["http://127.0.0.1:9999/cb"], "token_endpoint_auth_method": "none"},
+            ).json()
+            verifier, challenge = _pkce_pair()
+            auth_r = client.get(
+                "/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": reg["client_id"],
+                    "redirect_uri": "http://127.0.0.1:9999/cb",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                },
+                follow_redirects=False,
+            )
+            gp = parse_qs(urlparse(auth_r.headers["location"]).query)
+            last_nonce["value"] = gp["nonce"][0]
+            cb = client.get(
+                "/oauth/callback",
+                params={"code": "g-ok", "state": gp["state"][0]},
+                follow_redirects=False,
+            )
+            mcp_code = parse_qs(urlparse(cb.headers["location"]).query)["code"][0]
+            tok = client.post(
+                "/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": mcp_code,
+                    "redirect_uri": "http://127.0.0.1:9999/cb",
+                    "client_id": reg["client_id"],
+                    "code_verifier": verifier,
+                },
+            ).json()["access_token"]
+
+            headers = {"Authorization": f"Bearer {tok}", "Accept": "application/json, text/event-stream"}
+            init = client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1.0"},
+                    },
+                },
+            )
+            headers["Mcp-Session-Id"] = init.headers["mcp-session-id"]
+            client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+            r_logs = client.post(
+                "/mcp",
+                headers=headers,
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_logs", "arguments": {"source": "tunnel", "lines": 42}}},
+            )
+            self.assertEqual(r_logs.status_code, 200)
+            self.assertIn("line-42", r_logs.text)
+
+            payload_b64 = b64.b64encode(b"binary-data-123").decode("ascii")
+            r_up = client.post(
+                "/mcp",
+                headers=headers,
+                json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "upload_file", "arguments": {"remote_path": "data/sample.bin", "content_base64": payload_b64}}},
+            )
+            self.assertEqual(r_up.status_code, 200)
+            self.assertIn('"isError":false', r_up.text)
+            self.assertEqual(stored["data/sample.bin"], b"binary-data-123")
+
+            r_dl = client.post(
+                "/mcp",
+                headers=headers,
+                json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "download_file", "arguments": {"remote_path": "data/sample.bin"}}},
+            )
+            self.assertEqual(r_dl.status_code, 200)
+            self.assertIn(payload_b64, r_dl.text)
+
+            r_bad_b64 = client.post(
+                "/mcp",
+                headers=headers,
+                json={"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "upload_file", "arguments": {"remote_path": "data/bad.bin", "content_base64": "!!!not-b64!!!"}}},
+            )
+            self.assertEqual(r_bad_b64.status_code, 200)
+            self.assertIn("not valid base64", r_bad_b64.text)
+
+            r_miss = client.post(
+                "/mcp",
+                headers=headers,
+                json={"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "download_file", "arguments": {"remote_path": "data/missing.bin"}}},
+            )
+            self.assertEqual(r_miss.status_code, 200)
+            self.assertIn("File not found", r_miss.text)
+
 
 if __name__ == "__main__":
     unittest.main()

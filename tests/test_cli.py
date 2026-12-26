@@ -273,6 +273,69 @@ class CliTests(unittest.TestCase):
             else:
                 os.environ["RCTL_NO_HISTORY"] = orig_no_hist
 
+    def test_parse_logs_args_and_validate_remote_file_path(self):
+        self.assertEqual(rctl_cli._parse_logs_args([]), ("server", 100))
+        self.assertEqual(rctl_cli._parse_logs_args(["tunnel", "--lines", "25"]), ("tunnel", 25))
+        self.assertEqual(rctl_cli._parse_logs_args(["server", "50"]), ("server", 50))
+        for bad in (["--lines"], ["--lines", "0"], ["--lines", "501"], ["unknown"]):
+            with self.assertRaises(ValueError):
+                rctl_cli._parse_logs_args(bad)
+
+        self.assertEqual(rctl_cli._validate_remote_file_path("dir/file.txt"), "dir/file.txt")
+        for bad_path in ("", "/etc/passwd", "../evil", "a\\b", "C:/x", "a:b", "dir/", "CON.txt"):
+            with self.assertRaises(ValueError):
+                rctl_cli._validate_remote_file_path(bad_path)
+
+    def test_fetch_logs_upload_and_download_commands(self):
+        fake_session = mock.MagicMock()
+
+        # Logs
+        fake_session.get.return_value = DummyResponse(200, {"source": "tunnel", "text": "ok\x1b]52;c;Z\x07\n"})
+        with mock.patch.object(rctl_cli, "_get_session", return_value=fake_session):
+            self.assertTrue(rctl_cli.fetch_logs("tunnel", 20))
+        self.assertEqual(fake_session.get.call_args.kwargs["params"], {"source": "tunnel", "lines": 20})
+        self.assertIs(fake_session.get.call_args.kwargs["allow_redirects"], False)
+
+        # Redirect refused on logs
+        fake_session.get.return_value = DummyResponse(302, {})
+        with mock.patch.object(rctl_cli, "_get_session", return_value=fake_session):
+            self.assertFalse(rctl_cli.fetch_logs("server", 10))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_file = os.path.join(tmpdir, "in.bin")
+            with open(src_file, "wb") as f:
+                f.write(b"hello-transfer")
+            fake_session.post.return_value = DummyResponse(200, {"status": "success", "path": "out/in.bin", "size": 14})
+            with mock.patch.object(rctl_cli, "_get_session", return_value=fake_session):
+                self.assertTrue(rctl_cli.upload_file(src_file, "out/in.bin"))
+            self.assertEqual(fake_session.post.call_args.kwargs["params"], {"path": "out/in.bin"})
+            self.assertIs(fake_session.post.call_args.kwargs["allow_redirects"], False)
+
+            class StreamResponse(DummyResponse):
+                def iter_content(self, chunk_size=65536):
+                    yield b"abc"
+                    yield b"123"
+
+            dst_file = os.path.join(tmpdir, "dl.bin")
+            fake_session.get.return_value = StreamResponse(200, {})
+            with mock.patch.object(rctl_cli, "_get_session", return_value=fake_session):
+                self.assertTrue(rctl_cli.download_file("out/dl.bin", dst_file))
+            with open(dst_file, "rb") as f:
+                self.assertEqual(f.read(), b"abc123")
+            self.assertIs(fake_session.get.call_args.kwargs["allow_redirects"], False)
+
+            # Enforce download size limit
+            orig_limit = rctl_cli.MAX_UPLOAD_BYTES
+            rctl_cli.MAX_UPLOAD_BYTES = 4
+            dst_big = os.path.join(tmpdir, "big.bin")
+            fake_session.get.return_value = StreamResponse(200, {})
+            try:
+                with mock.patch.object(rctl_cli, "_get_session", return_value=fake_session):
+                    self.assertFalse(rctl_cli.download_file("out/big.bin", dst_big))
+                self.assertFalse(os.path.exists(dst_big))
+            finally:
+                rctl_cli.MAX_UPLOAD_BYTES = orig_limit
+
 
 if __name__ == "__main__":
     unittest.main()

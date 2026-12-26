@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
 import re
@@ -35,7 +37,9 @@ PENDING_AUTH_TTL_SECONDS = 300
 AUTH_CODE_TTL_SECONDS = 120
 ACCESS_TOKEN_TTL_SECONDS = 3600
 REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 3600
-MAX_COMMAND_LENGTH = 4096
+MAX_COMMAND_LENGTH = 131_072
+MAX_MCP_FILE_BYTES = 5 * 1024 * 1024
+MAX_MCP_REQUEST_BODY_SIZE = 10 * 1024 * 1024
 MAX_POLL_WAIT_SECONDS = 30.0
 MAX_RUN_TIMEOUT_SECONDS = 300.0
 MAX_TOOL_OUTPUT_CHARS = 1_000_000
@@ -185,6 +189,9 @@ def build_mcp_app(
     *,
     start_task_fn: Callable[[str], str],
     get_task_fn: Callable[[str, float], Awaitable[Dict[str, Any]]],
+    get_logs_fn: Optional[Callable[[str, int], Dict[str, Any]]] = None,
+    upload_file_fn: Optional[Callable[[str, bytes], tuple[str, int]]] = None,
+    download_file_fn: Optional[Callable[[str, int], tuple[str, bytes]]] = None,
     jwks_client: Optional[Any] = None,
     token_exchange_fn: Optional[Callable[[str], Awaitable[str]]] = None,
 ) -> Optional[tuple[Any, list[str]]]:
@@ -230,6 +237,7 @@ def build_mcp_app(
             RevocationOptions,
         )
         from mcp.server.mcpserver import MCPServer
+        from mcp.server.mcpserver.exceptions import ToolError
         from mcp.server.transport_security import TransportSecuritySettings
         from pydantic import AnyHttpUrl
         from starlette.requests import Request
@@ -615,29 +623,51 @@ def build_mcp_app(
 
     def _validate_command(command: str) -> str:
         if not isinstance(command, str) or not (1 <= len(command) <= MAX_COMMAND_LENGTH):
-            raise ValueError(f"command must be 1..{MAX_COMMAND_LENGTH} characters")
+            raise ToolError(f"command must be 1..{MAX_COMMAND_LENGTH} characters (got {len(command) if isinstance(command, str) else 'non-string'})")
         return command
+
+    def _invoke_start(command: str) -> str:
+        try:
+            return start_task_fn(command)
+        except ToolError:
+            raise
+        except Exception as exc:
+            detail = getattr(exc, "detail", None)
+            if detail:
+                raise ToolError(str(detail)) from exc
+            raise
+
+    async def _invoke_poll(task_id: str, wait: float) -> Dict[str, Any]:
+        try:
+            return await get_task_fn(task_id, wait)
+        except ToolError:
+            raise
+        except Exception as exc:
+            detail = getattr(exc, "detail", None)
+            if detail:
+                raise ToolError(str(detail)) from exc
+            raise
 
     @mcp_server.tool()
     def exec_command(command: str) -> Dict[str, Any]:
-        """Start a shell command asynchronously and return its task_id."""
+        """Start a shell command or multiline script/heredoc (up to 131072 chars) asynchronously and return its task_id."""
         valid_cmd = _validate_command(command)
-        return {"task_id": start_task_fn(valid_cmd)}
+        return {"task_id": _invoke_start(valid_cmd)}
 
     @mcp_server.tool()
     async def get_task_status(task_id: str, wait: float = 0.0) -> Dict[str, Any]:
         """Poll incremental stdout/stderr and completion status for a running task."""
         if not _is_valid_uuid(task_id):
-            raise ValueError("task_id must be a valid UUID")
+            raise ToolError("task_id must be a valid UUID")
         clamped_wait = max(0.0, min(float(wait), MAX_POLL_WAIT_SECONDS))
-        return await get_task_fn(task_id, clamped_wait)
+        return await _invoke_poll(task_id, clamped_wait)
 
     @mcp_server.tool()
     async def run_command(command: str, timeout: float = 60.0) -> Dict[str, Any]:
-        """Execute a shell command and wait for completion up to timeout seconds (max 300)."""
+        """Execute a shell command or multiline script/heredoc (up to 131072 chars) and wait up to timeout seconds (max 300)."""
         valid_cmd = _validate_command(command)
         max_wait = max(1.0, min(float(timeout), MAX_RUN_TIMEOUT_SECONDS))
-        task_id = start_task_fn(valid_cmd)
+        task_id = _invoke_start(valid_cmd)
         deadline = time.monotonic() + max_wait
         stdout_parts: list[str] = []
         stderr_parts: list[str] = []
@@ -649,7 +679,7 @@ def build_mcp_app(
         while True:
             remaining = deadline - time.monotonic()
             wait_step = max(0.0, min(15.0, remaining))
-            chunk = await get_task_fn(task_id, wait_step)
+            chunk = await _invoke_poll(task_id, wait_step)
             last_cwd = chunk.get("cwd", last_cwd)
             out = chunk.get("stdout", "")
             err = chunk.get("stderr", "")
@@ -688,6 +718,62 @@ def build_mcp_app(
                     "truncated": truncated,
                 }
 
+    if get_logs_fn is not None:
+        @mcp_server.tool()
+        def get_logs(source: str = "server", lines: int = 100) -> Dict[str, Any]:
+            """Fetch recent redacted server or tunnel logs (source='server'|'tunnel', lines=1..500)."""
+            try:
+                return get_logs_fn(source, int(lines))
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+
+    if upload_file_fn is not None:
+        @mcp_server.tool()
+        async def upload_file(remote_path: str, content_base64: str) -> Dict[str, Any]:
+            """Upload a base64-encoded file (max 5 MiB decoded) to a relative path under SERVER_ROOT."""
+            if not isinstance(content_base64, str):
+                raise ToolError("content_base64 must be a string")
+            compact = "".join(content_base64.split())
+            max_encoded = ((MAX_MCP_FILE_BYTES + 2) // 3) * 4
+            if len(compact) > max_encoded:
+                raise ToolError(
+                    f"File exceeds {MAX_MCP_FILE_BYTES} byte MCP limit; use rctl_cli upload for larger files"
+                )
+            try:
+                data = base64.b64decode(compact, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ToolError("content_base64 is not valid base64") from exc
+            if len(data) > MAX_MCP_FILE_BYTES:
+                raise ToolError(
+                    f"File exceeds {MAX_MCP_FILE_BYTES} byte MCP limit; use rctl_cli upload for larger files"
+                )
+            try:
+                normalized_path, size = await asyncio.to_thread(upload_file_fn, remote_path, data)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+            return {
+                "status": "success",
+                "path": normalized_path,
+                "size": size,
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+
+    if download_file_fn is not None:
+        @mcp_server.tool()
+        async def download_file(remote_path: str, max_bytes: int = MAX_MCP_FILE_BYTES) -> Dict[str, Any]:
+            """Download a file (max 5 MiB) from a relative path under SERVER_ROOT as base64."""
+            limit = max(1, min(int(max_bytes), MAX_MCP_FILE_BYTES))
+            try:
+                normalized_path, data = await asyncio.to_thread(download_file_fn, remote_path, limit)
+            except (FileNotFoundError, ValueError) as exc:
+                raise ToolError(str(exc)) from exc
+            return {
+                "path": normalized_path,
+                "size": len(data),
+                "content_base64": base64.b64encode(data).decode("ascii"),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+
     parsed_public = urlparse(public_url)
     transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -702,6 +788,7 @@ def build_mcp_app(
     mcp_app = mcp_server.streamable_http_app(
         streamable_http_path=MCP_PATH,
         stateless_http=False,
+        max_request_body_size=MAX_MCP_REQUEST_BODY_SIZE,
         transport_security=transport_security,
     )
     oauth_paths = sorted(

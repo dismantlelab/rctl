@@ -109,8 +109,13 @@ rctl_cli
 
 Inside the shell, you can use:
 - sync - upload the current repository contents to the remote server
+- logs [server|tunnel] [--lines N] - view recent redacted server or tunnel logs
+- upload <local_path> <remote_path> - upload a single file (up to 100 MiB) under `SERVER_ROOT`
+- download <remote_path> [local_path] - download a single file (up to 100 MiB) from `SERVER_ROOT`
 - exit - close the shell
 - clear - clear the terminal output
+
+One-shot equivalents: `rctl_cli logs [server|tunnel] [--lines N]`, `rctl_cli upload <local_path> <remote_path>`, `rctl_cli download <remote_path> [local_path]`.
 
 ## Syncing Files
 
@@ -135,7 +140,7 @@ For production or shared environments, use a strong token and avoid exposing the
 
 ## Optional MCP Server (Google OAuth 2.1)
 
-`rctl_server` can also expose a Streamable HTTP MCP endpoint at `/mcp` with tools `run_command`, `exec_command`, and `get_task_status`, protected by a Google OAuth 2.1 proxy and an explicit email allowlist.
+`rctl_server` can also expose a Streamable HTTP MCP endpoint at `/mcp` with tools `run_command`, `exec_command`, `get_task_status`, `get_logs`, `upload_file`, and `download_file`, protected by a Google OAuth 2.1 proxy and an explicit email allowlist.
 
 1. Install extras: `pip install "dismantlelab-rctl[server,mcp]"`
 2. Register `https://<your-public-domain>/oauth/callback` as an Authorized Redirect URI on a Google Cloud OAuth 2.0 Web Client.

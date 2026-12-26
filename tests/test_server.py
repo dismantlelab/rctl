@@ -261,6 +261,7 @@ class ServerTests(unittest.TestCase):
                     self.assertNotIn("CF_TUNNEL_TOKEN", env)
                 self.assertFalse(os.path.exists(os.path.join(self.server.task_dir, "fail-open.stdout")))
                 self.assertFalse(os.path.exists(os.path.join(self.server.task_dir, "fail-open.stderr")))
+                self.assertFalse(os.path.exists(os.path.join(self.server.task_dir, "fail-open.sh")))
             finally:
                 if orig_auth is None:
                     os.environ.pop("AUTH_TOKEN", None)
@@ -270,6 +271,75 @@ class ServerTests(unittest.TestCase):
                     os.environ.pop("CF_TUNNEL_TOKEN", None)
                 else:
                     os.environ["CF_TUNNEL_TOKEN"] = orig_cf
+
+    def test_task_posix_writes_normalized_script_file_for_long_heredocs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            captured = {}
+
+            def fake_popen(args, **kwargs):
+                captured["args"] = args
+                captured["kwargs"] = kwargs
+                with open(args[1], "r", encoding="utf-8") as f:
+                    captured["script"] = f.read()
+                raise OSError("stop")
+
+            heredoc = "cat << 'EOF' > out.py\r\n" + ("print('x')\r\n" * 500) + "EOF\r\n"
+            with mock.patch.object(self.server.os, "name", "posix"), mock.patch.object(
+                self.server.subprocess, "Popen", side_effect=fake_popen
+            ):
+                with self.assertRaises(OSError):
+                    self.server.Task("heredoc-test", heredoc, tmpdir)
+
+            self.assertEqual(captured["args"][0], "/bin/bash")
+            self.assertIs(captured["kwargs"]["shell"], False)
+            self.assertNotIn("\r\n", captured["script"])
+            self.assertIn("__rctl_rc=$?", captured["script"])
+            self.assertFalse(os.path.exists(captured["args"][1]))
+
+    def test_logs_redaction_and_file_transfer_endpoints(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig_root = self.server.SERVER_ROOT
+            self.server.SERVER_ROOT = tmpdir
+            try:
+                # Server logs redact AUTH_TOKEN and bearer headers.
+                self.server._append_server_log(f"INFO test: token={self._test_token} Authorization: Bearer secret123")
+                logs_resp = self.client.get("/logs?source=server&lines=10", headers=self.headers)
+                self.assertEqual(logs_resp.status_code, 200)
+                self.assertNotIn(self._test_token, logs_resp.json()["text"])
+                self.assertNotIn("secret123", logs_resp.json()["text"])
+
+                # Tunnel log reads tail and redacts tokens.
+                with open(os.path.join(tmpdir, "tunnel.log"), "w", encoding="utf-8") as f:
+                    f.write("started --token abcdef\nline2\n")
+                t_resp = self.client.get("/logs?source=tunnel&lines=5", headers=self.headers)
+                self.assertEqual(t_resp.status_code, 200)
+                self.assertNotIn("abcdef", t_resp.json()["text"])
+                self.assertIn("line2", t_resp.json()["text"])
+
+                # Upload & download single file inside SERVER_ROOT.
+                up = self.client.post(
+                    "/files/upload?path=sub/note.bin",
+                    headers=self.headers,
+                    files={"file": ("note.bin", io.BytesIO(b"payload-99"), "application/octet-stream")},
+                )
+                self.assertEqual(up.status_code, 200, up.text)
+                dl = self.client.get("/files/download?path=sub/note.bin", headers=self.headers)
+                self.assertEqual(dl.status_code, 200)
+                self.assertEqual(dl.content, b"payload-99")
+                self.assertEqual(dl.headers.get("x-content-type-options"), "nosniff")
+
+                # Protected and traversal paths rejected.
+                for bad in ("../outside.txt", ".env", "tasks/x.stdout", "tunnel.log", "cloudflared"):
+                    r_up = self.client.post(
+                        f"/files/upload?path={bad}",
+                        headers=self.headers,
+                        files={"file": ("x", io.BytesIO(b"1"), "application/octet-stream")},
+                    )
+                    self.assertEqual(r_up.status_code, 400, (bad, r_up.text))
+                    r_dl = self.client.get(f"/files/download?path={bad}", headers=self.headers)
+                    self.assertEqual(r_dl.status_code, 400, (bad, r_dl.text))
+            finally:
+                self.server.SERVER_ROOT = orig_root
 
 
 if __name__ == "__main__":

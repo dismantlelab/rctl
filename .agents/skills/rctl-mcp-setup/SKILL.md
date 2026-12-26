@@ -103,9 +103,12 @@ The client will automatically:
 
 ### Exposed Tools
 
-- `run_command(command, timeout=60.0)` — Runs a shell command (`1..4096` chars) and waits up to `timeout` seconds (max `300`), returning `{task_id, completed, exit_code, stdout, stderr, cwd, truncated}`.
+- `run_command(command, timeout=60.0)` — Runs a shell command or multiline script/heredoc (`1..131072` chars) and waits up to `timeout` seconds (max `300`), returning `{task_id, completed, exit_code, stdout, stderr, cwd, truncated}`.
 - `exec_command(command)` — Starts a command asynchronously and returns `{task_id}`.
 - `get_task_status(task_id, wait=0.0)` — Polls output and completion status for a task UUID (`wait` clamped to `0..30s`).
+- `get_logs(source="server", lines=100)` — Fetches recent redacted server or `cloudflared` tunnel logs (`source`: `server` or `tunnel`, `lines`: `1..500`).
+- `upload_file(remote_path, content_base64)` — Uploads a base64-encoded file (up to `5 MiB` decoded) to a relative path inside `SERVER_ROOT` (for larger files up to `100 MiB`, use `rctl_cli upload`).
+- `download_file(remote_path, max_bytes=5242880)` — Downloads a file (up to `5 MiB`) from a relative path inside `SERVER_ROOT` as base64 with `sha256` (for larger files up to `100 MiB`, use `rctl_cli download`).
 
 ## Security Notes
 
