@@ -276,8 +276,8 @@ def load_server_config() -> Dict[str, str]:
     runtime_env = get_runtime_env()
     if runtime_env == "kaggle":
         print("Running in Kaggle environment.")
-        auth_token = ""
-        cf_tunnel_token = ""
+        auth_token = os.environ.get("AUTH_TOKEN") or ""
+        cf_tunnel_token = os.environ.get("CF_TUNNEL_TOKEN") or ""
 
         try:
             from kaggle_secrets import UserSecretsClient  # type: ignore
